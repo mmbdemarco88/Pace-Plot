@@ -14,8 +14,8 @@ android {
         applicationId = "com.stridecircuit.paceplot"
         minSdk = 26
         targetSdk = 35
-        versionCode = System.getenv("PACEPLOT_VERSION_CODE")?.toIntOrNull() ?: 1
-        versionName = "1.0.0"
+        versionCode = System.getenv("PACEPLOT_VERSION_CODE")?.toIntOrNull() ?: 101
+        versionName = System.getenv("PACEPLOT_VERSION_NAME") ?: "3.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

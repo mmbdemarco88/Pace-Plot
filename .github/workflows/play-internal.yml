@@ -46,8 +46,11 @@ jobs:
           PACEPLOT_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           PACEPLOT_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           PACEPLOT_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          PACEPLOT_VERSION_CODE: ${{ github.run_number }}
-        run: gradle testDebugUnitTest bundleRelease --no-daemon
+        run: |
+          export PACEPLOT_VERSION_CODE=$(( ${{ github.run_number }} + 100 ))
+          export PACEPLOT_VERSION_NAME="3.0.${{ github.run_number }}"
+          echo "Building signed Play Console AAB: versionCode=${PACEPLOT_VERSION_CODE}, versionName=${PACEPLOT_VERSION_NAME}"
+          gradle testDebugUnitTest bundleRelease --no-daemon
 
       - name: Prepare Signed Release AAB
         run: cp android/app/build/outputs/bundle/release/app-release.aab PacePlot-release.aab
