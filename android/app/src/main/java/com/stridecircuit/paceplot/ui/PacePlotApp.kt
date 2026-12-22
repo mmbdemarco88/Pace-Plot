@@ -1,0 +1,212 @@
+package com.stridecircuit.paceplot.ui
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.EmojiEvents
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.stridecircuit.paceplot.ui.screens.HealthScreen
+import com.stridecircuit.paceplot.ui.screens.PlannerScreen
+import com.stridecircuit.paceplot.ui.screens.RacesSavedScreen
+import com.stridecircuit.paceplot.ui.screens.SafeGuardScreen
+
+private data class NavTab(val label: String, val icon: ImageVector)
+
+@Composable
+fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
+    val context = LocalContext.current
+    val uiState by vm.uiState.collectAsStateWithLifecycle()
+    val authUser by vm.authUser.collectAsStateWithLifecycle()
+    val telemetry by vm.telemetry.collectAsStateWithLifecycle()
+    val beaconState by vm.beaconState.collectAsStateWithLifecycle()
+    val bleHrState by vm.bleHrState.collectAsStateWithLifecycle()
+    val savedRoutes by vm.savedRoutes.collectAsStateWithLifecycle()
+    val contacts by vm.emergencyContacts.collectAsStateWithLifecycle()
+    val activities by vm.runActivities.collectAsStateWithLifecycle()
+    val completions by vm.trainingCompletions.collectAsStateWithLifecycle()
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val runtimePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        vm.startNavigation(simulate = false)
+    }
+
+    val blePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        vm.bleHeartRateManager.startScan()
+    }
+
+    val healthConnectLauncher = rememberLauncherForActivityResult(
+        contract = PermissionController.createRequestPermissionResultContract()
+    ) { _ -> }
+
+    LaunchedEffect(uiState.statusBanner) {
+        uiState.statusBanner?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            vm.dismissBanner()
+        }
+    }
+
+    val tabs = listOf(
+        NavTab("Plan", Icons.Default.Map),
+        NavTab("SafeGuard", Icons.Default.Shield),
+        NavTab("Health", Icons.Default.Favorite),
+        NavTab("Races", Icons.Default.EmojiEvents)
+    )
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            NavigationBar {
+                tabs.forEachIndexed { idx, tab ->
+                    NavigationBarItem(
+                        selected = selectedTab == idx,
+                        onClick = { selectedTab = idx },
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (selectedTab) {
+                0 -> PlannerScreen(
+                    state = uiState,
+                    telemetry = telemetry,
+                    liveHrBpm = bleHrState.liveBpm,
+                    onSearchQueryChange = vm::updateSearchQuery,
+                    onSelectPlace = vm::selectGeocodedPlace,
+                    onDistanceChange = vm::updateTargetDistance,
+                    onDistanceChangeFinished = vm::generateRoute,
+                    onSurfaceChange = vm::updateSurfaceStyle,
+                    onCycleVariant = vm::cycleRouteVariant,
+                    onSaveRoute = vm::saveCurrentRoute,
+                    onExportGpx = {
+                        vm.createGpxShareIntent()?.let { intent ->
+                            context.startActivity(Intent.createChooser(intent, "Export GPX Route"))
+                        }
+                    },
+                    onStartNav = { simulate ->
+                        if (simulate) {
+                            vm.startNavigation(simulate = true)
+                        } else {
+                            val perms = buildList {
+                                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                                add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }.toTypedArray()
+                            runtimePermissionLauncher.launch(perms)
+                        }
+                    },
+                    onPauseResume = vm::pauseOrResumeNavigation,
+                    onToggleMute = vm::toggleVoiceMute,
+                    onStopRun = vm::stopAndSaveRun
+                )
+
+                1 -> SafeGuardScreen(
+                    beaconState = beaconState,
+                    contacts = contacts,
+                    onToggleBeacon = vm::toggleSafeGuardBeacon,
+                    onToggleImmobility = vm::toggleImmobilityMonitor,
+                    onShareBeaconLink = { shareUrl ->
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(
+                                Intent.EXTRA_TEXT,
+                                "Track my live run with Stride SafeGuard™ on Pace Plot: $shareUrl"
+                            )
+                        }
+                        context.startActivity(Intent.createChooser(intent, "Share Live Beacon"))
+                    },
+                    onTriggerSos = vm::triggerManualSos,
+                    onCancelSos = vm::cancelSos,
+                    onAddContact = vm::addEmergencyContact,
+                    onDeleteContact = vm::deleteEmergencyContact
+                )
+
+                2 -> HealthScreen(
+                    state = uiState,
+                    bleHrState = bleHrState,
+                    activities = activities,
+                    completions = completions,
+                    onScanBleHr = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            blePermissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.BLUETOOTH_SCAN,
+                                    Manifest.permission.BLUETOOTH_CONNECT
+                                )
+                            )
+                        } else {
+                            vm.bleHeartRateManager.startScan()
+                        }
+                    },
+                    onDisconnectBleHr = { vm.bleHeartRateManager.disconnect() },
+                    onRequestHealthConnect = {
+                        healthConnectLauncher.launch(vm.healthConnectManager.requiredPermissions)
+                    },
+                    onSelectGoal = vm::selectTrainingGoal,
+                    onSelectWeek = vm::selectTrainingWeek,
+                    onToggleWorkout = vm::toggleTrainingWorkout
+                )
+
+                3 -> RacesSavedScreen(
+                    raceEvents = vm.raceEvents,
+                    savedRoutes = savedRoutes,
+                    subscriptionStatus = uiState.subscriptionStatus,
+                    authUser = authUser,
+                    isSigningIn = uiState.isSigningIn,
+                    onSignInWithGoogle = { vm.signInWithGoogle(context) },
+                    onSignOut = { vm.signOut(context) },
+                    onPlanFromRace = { event ->
+                        vm.planFromRaceEvent(event)
+                        selectedTab = 0
+                    },
+                    onLoadSavedRoute = { entity ->
+                        vm.loadSavedRoute(entity)
+                        selectedTab = 0
+                    },
+                    onDeleteSavedRoute = vm::deleteSavedRoute
+                )
+            }
+        }
+    }
+}

@@ -13,3 +13,11 @@ dist/
 .agents/
 .DS_Store
 *.log
+
+# Native Android Gradle build artifacts
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/local.properties
+

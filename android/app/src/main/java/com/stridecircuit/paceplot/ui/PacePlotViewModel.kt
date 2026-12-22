@@ -1,0 +1,474 @@
+package com.stridecircuit.paceplot.ui
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.stridecircuit.paceplot.PacePlotApplication
+import com.stridecircuit.paceplot.auth.AuthUser
+import com.stridecircuit.paceplot.auth.GoogleSignInManager
+import com.stridecircuit.paceplot.auth.SignInResult
+import com.stridecircuit.paceplot.data.local.EmergencyContactEntity
+import com.stridecircuit.paceplot.data.local.RunActivityEntity
+import com.stridecircuit.paceplot.data.local.SavedRouteEntity
+import com.stridecircuit.paceplot.domain.BeaconState
+import com.stridecircuit.paceplot.domain.GeocodedPlace
+import com.stridecircuit.paceplot.domain.GpsMathEngine
+import com.stridecircuit.paceplot.domain.LatLngPoint
+import com.stridecircuit.paceplot.domain.PlannedRoute
+import com.stridecircuit.paceplot.domain.RaceEvent
+import com.stridecircuit.paceplot.domain.RunTelemetry
+import com.stridecircuit.paceplot.domain.SubscriptionStatus
+import com.stridecircuit.paceplot.domain.SurfaceStyle
+import com.stridecircuit.paceplot.domain.TrainingGoal
+import com.stridecircuit.paceplot.domain.TrainingPlan
+import com.stridecircuit.paceplot.domain.TrainingPlanGenerator
+import com.stridecircuit.paceplot.domain.WeatherSnapshot
+import com.stridecircuit.paceplot.service.BleHeartRateManager
+import com.stridecircuit.paceplot.service.BleHeartRateState
+import com.stridecircuit.paceplot.service.HealthConnectAvailability
+import com.stridecircuit.paceplot.service.HealthConnectManager
+import com.stridecircuit.paceplot.service.NavigationService
+import com.stridecircuit.paceplot.service.SafeGuardMonitor
+import com.stridecircuit.paceplot.service.VoiceGuidanceEngine
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.time.Instant
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+data class PacePlotUiState(
+    val origin: LatLngPoint = LatLngPoint(41.3857, -81.7058), // Parma / Cleveland metro default
+    val locationName: String = "Parma Park Greenway",
+    val targetDistanceMiles: Double = 3.1,
+    val targetPaceSeconds: Int = 510, // 8'30"/mi
+    val surfaceStyle: SurfaceStyle = SurfaceStyle.GREENWAYS,
+    val variantIndex: Int = 0,
+    val activeRoute: PlannedRoute? = null,
+    val isGeneratingRoute: Boolean = false,
+    val searchQuery: String = "",
+    val searchResults: List<GeocodedPlace> = emptyList(),
+    val isSearching: Boolean = false,
+    val weather: WeatherSnapshot? = null,
+    val selectedTrainingGoal: TrainingGoal = TrainingGoal.FIVE_K,
+    val selectedTrainingWeekIndex: Int = 0,
+    val trainingPlan: TrainingPlan = TrainingPlanGenerator.generate4WeekPlan(TrainingGoal.FIVE_K, 510),
+    val subscriptionStatus: SubscriptionStatus = SubscriptionStatus.TRIAL_ACTIVE,
+    val healthConnectAvailability: HealthConnectAvailability = HealthConnectAvailability.UNAVAILABLE,
+    val healthConnectAuthorized: Boolean = false,
+    val isCloudSynced: Boolean = false,
+    val isSigningIn: Boolean = false,
+    val statusBanner: String? = null
+)
+
+class PacePlotViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as PacePlotApplication
+    private val repository = app.repository
+    private val voiceEngine = VoiceGuidanceEngine(application)
+    private val googleSignInManager = GoogleSignInManager()
+    val bleHeartRateManager = BleHeartRateManager(application)
+    val healthConnectManager = HealthConnectManager(application)
+
+    private var runStartInstant: Instant? = null
+
+    val safeGuardMonitor: SafeGuardMonitor = SafeGuardMonitor(
+        context = application,
+        scope = viewModelScope,
+        onSosDispatchNeeded = { beacon ->
+            val contacts = repository.getEmergencyContactsSnapshot()
+            val lastLoc = telemetry.value.currentPoint ?: _uiState.value.origin
+            val sent = safeGuardMonitor.dispatchEmergencySms(contacts, lastLoc)
+            repository.syncBeacon(
+                beacon = beacon,
+                point = lastLoc,
+                pace = telemetry.value.currentPaceFormatted,
+                distanceMiles = telemetry.value.distanceMiles,
+                routeTitle = _uiState.value.activeRoute?.title ?: "Safe Loop"
+            )
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (sent > 0) {
+                        "SOS alert dispatched to $sent emergency contact(s)"
+                    } else {
+                        "SOS triggered — emergency SMS composer opened"
+                    }
+                )
+            }
+        }
+    )
+
+    private val _uiState = MutableStateFlow(PacePlotUiState())
+    val uiState: StateFlow<PacePlotUiState> = _uiState.asStateFlow()
+
+    val authUser: StateFlow<AuthUser?> = googleSignInManager.currentUser
+    val telemetry: StateFlow<RunTelemetry> = NavigationService.telemetry
+    val beaconState: StateFlow<BeaconState> = safeGuardMonitor.state
+    val bleHrState: StateFlow<BleHeartRateState> = bleHeartRateManager.state
+
+    val savedRoutes: StateFlow<List<SavedRouteEntity>> = repository.savedRoutes
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val emergencyContacts: StateFlow<List<EmergencyContactEntity>> = repository.emergencyContacts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val runActivities: StateFlow<List<RunActivityEntity>> = repository.runActivities
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val trainingCompletions: StateFlow<Map<String, Boolean>> = repository.trainingCompletions
+        .let { flow ->
+            MutableStateFlow<Map<String, Boolean>>(emptyMap()).also { out ->
+                viewModelScope.launch {
+                    flow.collect { list ->
+                        out.value = list.associate { it.workoutKey to it.completed }
+                    }
+                }
+            }
+        }
+
+    val raceEvents: List<RaceEvent> = repository.getRunRaceUsaEvents()
+
+    init {
+        refreshEnvironmentStatus()
+        generateRoute()
+        refreshWeather()
+        observeTelemetryForBeaconSync()
+    }
+
+    private fun refreshEnvironmentStatus() {
+        viewModelScope.launch {
+            val availability = healthConnectManager.checkAvailability()
+            val authorized = healthConnectManager.hasAllPermissions()
+            _uiState.update {
+                it.copy(
+                    healthConnectAvailability = availability,
+                    healthConnectAuthorized = authorized,
+                    isCloudSynced = repository.firebaseSync.isCloudConnected()
+                )
+            }
+        }
+    }
+
+    private fun observeTelemetryForBeaconSync() {
+        viewModelScope.launch {
+            var lastSyncElapsed = -10L
+            telemetry.collect { t ->
+                if (t.isNavigating && beaconState.value.isBeaconActive && (t.elapsedSeconds - lastSyncElapsed >= 10L)) {
+                    lastSyncElapsed = t.elapsedSeconds
+                    val route = _uiState.value.activeRoute
+                    val remMiles = max(0.0, (route?.distanceMiles ?: _uiState.value.targetDistanceMiles) - t.distanceMiles)
+                    val etaMins = max(1, ((remMiles * _uiState.value.targetPaceSeconds) / 60.0).roundToInt())
+                    val etaText = "${etaMins}m remaining"
+                    val point = t.currentPoint ?: _uiState.value.origin
+                    val synced = repository.syncBeacon(
+                        beacon = beaconState.value,
+                        point = point,
+                        pace = t.currentPaceFormatted,
+                        distanceMiles = t.distanceMiles,
+                        routeTitle = route?.title ?: "Safe Loop"
+                    )
+                    safeGuardMonitor.updateLiveStatus(
+                        etaText = etaText,
+                        syncedIso = if (synced) Instant.now().toString() else null
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        if (query.trim().length < 2) {
+            _uiState.update { it.copy(searchResults = emptyList(), isSearching = false) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSearching = true) }
+            val results = repository.searchPlaces(query)
+            _uiState.update { it.copy(searchResults = results, isSearching = false) }
+        }
+    }
+
+    fun selectGeocodedPlace(place: GeocodedPlace) {
+        _uiState.update {
+            it.copy(
+                origin = place.point,
+                locationName = place.displayName,
+                searchQuery = "",
+                searchResults = emptyList(),
+                variantIndex = 0
+            )
+        }
+        generateRoute()
+        refreshWeather()
+    }
+
+    fun updateTargetDistance(miles: Double) {
+        val rounded = (miles * 10.0).roundToInt() / 10.0
+        _uiState.update { it.copy(targetDistanceMiles = rounded.coerceIn(0.5, 26.2)) }
+    }
+
+    fun updateTargetPace(secondsPerMile: Int) {
+        val clamped = secondsPerMile.coerceIn(330, 840)
+        _uiState.update {
+            it.copy(
+                targetPaceSeconds = clamped,
+                trainingPlan = TrainingPlanGenerator.generate4WeekPlan(it.selectedTrainingGoal, clamped)
+            )
+        }
+    }
+
+    fun updateSurfaceStyle(style: SurfaceStyle) {
+        _uiState.update { it.copy(surfaceStyle = style, variantIndex = 0) }
+        generateRoute()
+    }
+
+    fun cycleRouteVariant() {
+        _uiState.update { it.copy(variantIndex = (it.variantIndex + 1) % 3) }
+        generateRoute()
+    }
+
+    fun generateRoute() {
+        val state = _uiState.value
+        viewModelScope.launch {
+            _uiState.update { it.copy(isGeneratingRoute = true) }
+            val route = repository.generateLoop(
+                origin = state.origin,
+                targetDistanceMiles = state.targetDistanceMiles,
+                locationName = state.locationName,
+                surfaceStyle = state.surfaceStyle,
+                targetPaceSeconds = state.targetPaceSeconds,
+                variantIndex = state.variantIndex
+            )
+            _uiState.update { it.copy(activeRoute = route, isGeneratingRoute = false) }
+        }
+    }
+
+    fun planFromRaceEvent(event: RaceEvent) {
+        _uiState.update {
+            it.copy(
+                origin = event.startLine,
+                locationName = "${event.name} (${event.cityState})",
+                targetDistanceMiles = event.distanceMiles,
+                surfaceStyle = event.surfaceStyle,
+                variantIndex = 0,
+                statusBanner = "Loaded ${event.name} start line"
+            )
+        }
+        generateRoute()
+        refreshWeather()
+    }
+
+    fun loadSavedRoute(entity: SavedRouteEntity) {
+        val planned = repository.toPlannedRoute(entity, _uiState.value.targetPaceSeconds)
+        val firstPt = planned.path.firstOrNull() ?: _uiState.value.origin
+        _uiState.update {
+            it.copy(
+                origin = firstPt,
+                locationName = entity.locationName,
+                targetDistanceMiles = entity.distanceMiles,
+                surfaceStyle = planned.surfaceStyle,
+                activeRoute = planned,
+                statusBanner = "Loaded saved route: ${entity.title}"
+            )
+        }
+    }
+
+    fun saveCurrentRoute() {
+        val route = _uiState.value.activeRoute ?: return
+        viewModelScope.launch {
+            repository.saveRoute(route)
+            _uiState.update { it.copy(statusBanner = "Saved \"${route.title}\" offline & queued sync") }
+        }
+    }
+
+    fun deleteSavedRoute(id: String) {
+        viewModelScope.launch { repository.deleteSavedRoute(id) }
+    }
+
+    fun startNavigation(simulate: Boolean) {
+        val route = _uiState.value.activeRoute ?: return
+        runStartInstant = Instant.now()
+        NavigationService.start(app, route, simulate)
+        if (beaconState.value.isBeaconActive) {
+            safeGuardMonitor.setBeaconActive(true)
+        }
+    }
+
+    fun pauseOrResumeNavigation() {
+        val action = if (telemetry.value.isPaused) NavigationService.ACTION_RESUME else NavigationService.ACTION_PAUSE
+        NavigationService.sendAction(app, action)
+    }
+
+    fun toggleVoiceMute() {
+        NavigationService.sendAction(app, NavigationService.ACTION_TOGGLE_MUTE)
+    }
+
+    fun stopAndSaveRun() {
+        val current = telemetry.value
+        val route = _uiState.value.activeRoute
+        NavigationService.sendAction(app, NavigationService.ACTION_STOP)
+
+        if (current.elapsedSeconds >= 5L || current.distanceMiles >= 0.05) {
+            val endTime = Instant.now()
+            val startTime = runStartInstant ?: endTime.minusSeconds(current.elapsedSeconds)
+            val avgHr = bleHrState.value.liveBpm ?: 148
+            val calories = max(12, current.caloriesBurned)
+            val title = route?.title ?: "Pace Plot Safe Run"
+            viewModelScope.launch {
+                repository.recordRunActivity(
+                    routeTitle = title,
+                    distanceMiles = current.distanceMiles,
+                    durationSeconds = current.elapsedSeconds,
+                    avgPace = current.currentPaceFormatted,
+                    avgHeartRate = avgHr,
+                    calories = calories
+                )
+                val hcSaved = healthConnectManager.writeRunningWorkout(
+                    title = title,
+                    startTime = startTime,
+                    endTime = endTime,
+                    distanceMiles = current.distanceMiles,
+                    caloriesKcal = calories.toDouble()
+                )
+                _uiState.update {
+                    it.copy(
+                        statusBanner = if (hcSaved) {
+                            "Run saved to History & Health Connect!"
+                        } else {
+                            "Run saved to Pace Plot History!"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun createGpxShareIntent(): Intent? {
+        val route = _uiState.value.activeRoute ?: return null
+        val gpxXml = GpsMathEngine.exportRouteToGpx(route)
+        val gpxDir = File(app.cacheDir, "gpx").apply { mkdirs() }
+        val fileName = route.title.lowercase().replace(Regex("[^a-z0-9]+"), "_") + ".gpx"
+        val file = File(gpxDir, fileName)
+        file.writeText(gpxXml)
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "application/gpx+xml"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "Pace Plot Route: ${route.title}")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    fun addEmergencyContact(name: String, phone: String, role: String) {
+        viewModelScope.launch {
+            repository.addEmergencyContact(name, phone, role)
+            _uiState.update { it.copy(statusBanner = "Added emergency contact: $name") }
+        }
+    }
+
+    fun deleteEmergencyContact(id: String) {
+        viewModelScope.launch { repository.deleteEmergencyContact(id) }
+    }
+
+    fun toggleSafeGuardBeacon(active: Boolean) {
+        safeGuardMonitor.setBeaconActive(active)
+    }
+
+    fun toggleImmobilityMonitor(enabled: Boolean) {
+        safeGuardMonitor.setImmobilityMonitorEnabled(enabled)
+    }
+
+    fun triggerManualSos() {
+        safeGuardMonitor.triggerSosCountdown(voiceEngine)
+    }
+
+    fun cancelSos() {
+        safeGuardMonitor.cancelSosCountdown(voiceEngine)
+    }
+
+    fun selectTrainingGoal(goal: TrainingGoal) {
+        _uiState.update {
+            it.copy(
+                selectedTrainingGoal = goal,
+                selectedTrainingWeekIndex = 0,
+                trainingPlan = TrainingPlanGenerator.generate4WeekPlan(goal, it.targetPaceSeconds)
+            )
+        }
+    }
+
+    fun selectTrainingWeek(index: Int) {
+        _uiState.update { it.copy(selectedTrainingWeekIndex = index.coerceIn(0, 3)) }
+    }
+
+    fun toggleTrainingWorkout(goalId: String, weekNum: Int, dayOfWeek: String, completed: Boolean) {
+        viewModelScope.launch {
+            repository.toggleTrainingWorkout("$goalId-w$weekNum-$dayOfWeek", completed)
+        }
+    }
+
+    fun refreshWeather() {
+        val origin = _uiState.value.origin
+        viewModelScope.launch {
+            val snapshot = repository.fetchWeather(origin)
+            _uiState.update { it.copy(weather = snapshot) }
+        }
+    }
+
+    fun signInWithGoogle(activityContext: Context) {
+        if (_uiState.value.isSigningIn) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSigningIn = true) }
+            when (val res = googleSignInManager.signInWithGoogle(activityContext)) {
+                is SignInResult.Success -> _uiState.update {
+                    it.copy(
+                        isSigningIn = false,
+                        isCloudSynced = true,
+                        statusBanner = "Signed in as ${res.user.displayName}"
+                    )
+                }
+                SignInResult.Cancelled -> _uiState.update {
+                    it.copy(isSigningIn = false)
+                }
+                is SignInResult.Failure -> _uiState.update {
+                    it.copy(
+                        isSigningIn = false,
+                        statusBanner = res.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun signOut(activityContext: Context) {
+        viewModelScope.launch {
+            googleSignInManager.signOut(activityContext)
+            _uiState.update {
+                it.copy(
+                    isCloudSynced = false,
+                    statusBanner = "Signed out — offline Room storage still active"
+                )
+            }
+        }
+    }
+
+    fun dismissBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    override fun onCleared() {
+        googleSignInManager.shutdown()
+        safeGuardMonitor.shutdown()
+        bleHeartRateManager.disconnect()
+        voiceEngine.shutdown()
+        super.onCleared()
+    }
+}

@@ -1,0 +1,266 @@
+package com.stridecircuit.paceplot.data
+
+import com.stridecircuit.paceplot.data.local.EmergencyContactEntity
+import com.stridecircuit.paceplot.data.local.PacePlotDatabase
+import com.stridecircuit.paceplot.data.local.RunActivityEntity
+import com.stridecircuit.paceplot.data.local.SavedRouteEntity
+import com.stridecircuit.paceplot.data.local.TrainingCompletionEntity
+import com.stridecircuit.paceplot.data.remote.FirebaseSyncRepository
+import com.stridecircuit.paceplot.data.remote.GeocoderClient
+import com.stridecircuit.paceplot.data.remote.OpenMeteoWeatherClient
+import com.stridecircuit.paceplot.data.remote.OsrmRoutingClient
+import com.stridecircuit.paceplot.domain.BeaconState
+import com.stridecircuit.paceplot.domain.GeocodedPlace
+import com.stridecircuit.paceplot.domain.LatLngPoint
+import com.stridecircuit.paceplot.domain.PlannedRoute
+import com.stridecircuit.paceplot.domain.RaceEvent
+import com.stridecircuit.paceplot.domain.RouteStep
+import com.stridecircuit.paceplot.domain.SafeRouteCalculator
+import com.stridecircuit.paceplot.domain.SurfaceStyle
+import com.stridecircuit.paceplot.domain.WeatherSnapshot
+import kotlinx.coroutines.flow.Flow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.util.UUID
+
+/**
+ * Single source of truth combining offline-first Room SQLite, free OSM/OSRM/Open-Meteo APIs,
+ * and optional Firebase Firestore sync.
+ */
+class PacePlotRepository(
+    private val db: PacePlotDatabase,
+    private val routingClient: OsrmRoutingClient = OsrmRoutingClient(),
+    private val geocoderClient: GeocoderClient = GeocoderClient(),
+    private val weatherClient: OpenMeteoWeatherClient = OpenMeteoWeatherClient(),
+    val firebaseSync: FirebaseSyncRepository = FirebaseSyncRepository()
+) {
+    val savedRoutes: Flow<List<SavedRouteEntity>> = db.savedRouteDao().observeAll()
+    val emergencyContacts: Flow<List<EmergencyContactEntity>> = db.emergencyContactDao().observeAll()
+    val runActivities: Flow<List<RunActivityEntity>> = db.runActivityDao().observeAll()
+    val trainingCompletions: Flow<List<TrainingCompletionEntity>> = db.trainingCompletionDao().observeAll()
+
+    suspend fun generateLoop(
+        origin: LatLngPoint,
+        targetDistanceMiles: Double,
+        locationName: String,
+        surfaceStyle: SurfaceStyle,
+        targetPaceSeconds: Int,
+        variantIndex: Int = 0
+    ): PlannedRoute {
+        return routingClient.generateSafeLoop(
+            origin = origin,
+            targetDistanceMiles = targetDistanceMiles,
+            locationName = locationName,
+            surfaceStyle = surfaceStyle,
+            targetPaceSeconds = targetPaceSeconds,
+            variantIndex = variantIndex
+        )
+    }
+
+    suspend fun searchPlaces(query: String): List<GeocodedPlace> = geocoderClient.searchPlaces(query)
+
+    suspend fun fetchWeather(point: LatLngPoint): WeatherSnapshot = weatherClient.fetchWeather(point)
+
+    suspend fun saveRoute(route: PlannedRoute) {
+        val id = "route_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val pathJson = serializePath(route.path)
+        val entity = SavedRouteEntity(
+            id = id,
+            title = route.title,
+            locationName = route.locationName,
+            distanceMiles = route.distanceMiles,
+            safetyScore = "${route.safety.grade} (${route.safety.score})",
+            elevationGainFeet = route.elevationGainFeet,
+            surfaceStyleName = route.surfaceStyle.name,
+            pathJson = pathJson,
+            createdAtIso = Instant.now().toString()
+        )
+        db.savedRouteDao().upsert(entity)
+        val synced = firebaseSync.syncSavedRoute(entity, route.path)
+        if (synced) {
+            db.savedRouteDao().upsert(entity.copy(syncedToCloud = true))
+        }
+    }
+
+    suspend fun deleteSavedRoute(id: String) {
+        db.savedRouteDao().deleteById(id)
+        firebaseSync.deleteSavedRoute(id)
+    }
+
+    fun toPlannedRoute(entity: SavedRouteEntity, targetPaceSeconds: Int): PlannedRoute {
+        val path = deserializePath(entity.pathJson)
+        val style = SurfaceStyle.entries.firstOrNull { it.name == entity.surfaceStyleName } ?: SurfaceStyle.GREENWAYS
+        val steps = if (path.isNotEmpty()) {
+            listOf(
+                RouteStep("Follow ${entity.title}", entity.distanceMiles * 1609.344, path.first(), entity.locationName),
+                RouteStep("Arrive back at ${entity.locationName}", 0.0, path.last(), entity.locationName)
+            )
+        } else {
+            emptyList()
+        }
+        return PlannedRoute(
+            id = entity.id,
+            title = entity.title,
+            locationName = entity.locationName,
+            distanceMiles = entity.distanceMiles,
+            estimatedMinutes = ((entity.distanceMiles * targetPaceSeconds) / 60.0).toInt().coerceAtLeast(1),
+            elevationGainFeet = entity.elevationGainFeet,
+            surfaceStyle = style,
+            safety = SafeRouteCalculator.evaluateRouteSafety(emptyList(), style),
+            path = path,
+            steps = steps
+        )
+    }
+
+    suspend fun addEmergencyContact(name: String, phone: String, role: String = "Family") {
+        val cleanName = name.trim()
+        val cleanPhone = phone.trim()
+        if (cleanName.isBlank() || cleanPhone.isBlank()) return
+        val entity = EmergencyContactEntity(
+            id = "contact_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+            name = cleanName,
+            phone = cleanPhone,
+            role = role.ifBlank { "Family" },
+            createdAtIso = Instant.now().toString()
+        )
+        db.emergencyContactDao().upsert(entity)
+        val synced = firebaseSync.syncEmergencyContact(entity)
+        if (synced) {
+            db.emergencyContactDao().upsert(entity.copy(syncedToCloud = true))
+        }
+    }
+
+    suspend fun deleteEmergencyContact(id: String) {
+        db.emergencyContactDao().deleteById(id)
+        firebaseSync.deleteEmergencyContact(id)
+    }
+
+    suspend fun getEmergencyContactsSnapshot(): List<EmergencyContactEntity> =
+        db.emergencyContactDao().getAllSnapshot()
+
+    suspend fun recordRunActivity(
+        routeTitle: String,
+        distanceMiles: Double,
+        durationSeconds: Long,
+        avgPace: String,
+        avgHeartRate: Int,
+        calories: Int
+    ) {
+        val entity = RunActivityEntity(
+            id = "run_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+            routeTitle = routeTitle,
+            distanceMiles = distanceMiles,
+            durationSeconds = durationSeconds,
+            avgPace = avgPace,
+            avgHeartRate = avgHeartRate,
+            calories = calories,
+            completedAtIso = Instant.now().toString()
+        )
+        db.runActivityDao().upsert(entity)
+        val synced = firebaseSync.syncRunActivity(entity)
+        if (synced) {
+            db.runActivityDao().upsert(entity.copy(syncedToCloud = true))
+        }
+    }
+
+    suspend fun toggleTrainingWorkout(workoutKey: String, completed: Boolean) {
+        db.trainingCompletionDao().upsert(TrainingCompletionEntity(workoutKey, completed))
+    }
+
+    suspend fun syncBeacon(
+        beacon: BeaconState,
+        point: LatLngPoint,
+        pace: String,
+        distanceMiles: Double,
+        routeTitle: String
+    ): Boolean {
+        return firebaseSync.upsertBeaconSession(beacon, point, pace, distanceMiles, routeTitle)
+    }
+
+    fun getRunRaceUsaEvents(): List<RaceEvent> = listOf(
+        RaceEvent(
+            id = "cle-marathon",
+            name = "Cleveland Lakefront 10K",
+            cityState = "Cleveland, OH",
+            dateLabel = "May 17 • Start Line Ready",
+            distanceMiles = 6.2,
+            distanceLabel = "10K",
+            startLine = LatLngPoint(41.5055, -81.6954),
+            surfaceStyle = SurfaceStyle.GREENWAYS
+        ),
+        RaceEvent(
+            id = "nyc-central-5k",
+            name = "Central Park Dawn 5K",
+            cityState = "New York, NY",
+            dateLabel = "Jun 08 • Lit Park Loop",
+            distanceMiles = 3.1,
+            distanceLabel = "5K",
+            startLine = LatLngPoint(40.7725, -73.9735),
+            surfaceStyle = SurfaceStyle.LIT_TRAILS
+        ),
+        RaceEvent(
+            id = "chi-lakefront-half",
+            name = "Chicago Lakefront Half",
+            cityState = "Chicago, IL",
+            dateLabel = "Sep 14 • Trail Corridor",
+            distanceMiles = 13.1,
+            distanceLabel = "Half",
+            startLine = LatLngPoint(41.8827, -87.6192),
+            surfaceStyle = SurfaceStyle.GREENWAYS
+        ),
+        RaceEvent(
+            id = "boston-charles-5k",
+            name = "Charles River Esplanade 5K",
+            cityState = "Boston, MA",
+            dateLabel = "Oct 05 • Traffic-Free",
+            distanceMiles = 3.1,
+            distanceLabel = "5K",
+            startLine = LatLngPoint(42.3555, -71.0736),
+            surfaceStyle = SurfaceStyle.GREENWAYS
+        ),
+        RaceEvent(
+            id = "austin-ladybird-10k",
+            name = "Lady Bird Lake Trail 10K",
+            cityState = "Austin, TX",
+            dateLabel = "Nov 02 • Shaded Greenway",
+            distanceMiles = 6.2,
+            distanceLabel = "10K",
+            startLine = LatLngPoint(30.2649, -97.7475),
+            surfaceStyle = SurfaceStyle.LIT_TRAILS
+        ),
+        RaceEvent(
+            id = "sf-embarcadero-half",
+            name = "Embarcadero Waterfront Half",
+            cityState = "San Francisco, CA",
+            dateLabel = "Nov 23 • Flat Coastal",
+            distanceMiles = 13.1,
+            distanceLabel = "Half",
+            startLine = LatLngPoint(37.7955, -122.3937),
+            surfaceStyle = SurfaceStyle.QUIET_ROADS
+        )
+    )
+
+    companion object {
+        fun serializePath(path: List<LatLngPoint>): String {
+            val arr = JSONArray()
+            for (pt in path) {
+                arr.put(JSONObject().put("lat", pt.lat).put("lng", pt.lng))
+            }
+            return arr.toString()
+        }
+
+        fun deserializePath(json: String): List<LatLngPoint> {
+            if (json.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(json)
+                List(arr.length()) { idx ->
+                    val obj = arr.getJSONObject(idx)
+                    LatLngPoint(obj.getDouble("lat"), obj.getDouble("lng"))
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+}

@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "226479867100",
+    "project_id": "abstract-semiotics-pxq1s",
+    "storage_bucket": "abstract-semiotics-pxq1s.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:226479867100:android:dc193bb031bcbf062ce019",
+        "android_client_info": {
+          "package_name": "com.stridecircuit.paceplot"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "226479867100-rb6g0polls43qgam1880gk48oifserso.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyChHfTmX5GB9xmIAQ1Qo8CCM9iv-L7v5qM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "226479867100-rb6g0polls43qgam1880gk48oifserso.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
