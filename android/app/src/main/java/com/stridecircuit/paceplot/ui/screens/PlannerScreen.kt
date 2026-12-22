@@ -699,15 +699,32 @@ private fun RoutePlannerControls(
             Surface(
                 shape = RoundedCornerShape(50),
                 color = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.clickable { onRegenerateAiRoutes() }
+                modifier = Modifier.clickable(enabled = !state.isGeneratingRoute) { onRegenerateAiRoutes() }
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
-                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Refresh AI", style = MaterialTheme.typography.labelSmall)
+                    if (state.isGeneratingRoute) {
+                        CircularProgressIndicator(
+                            color = Terracotta,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    } else {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = null,
+                            tint = Terracotta,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (state.isGeneratingRoute) "Generating..." else "Refresh AI",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.isGeneratingRoute) Terracotta else MaterialTheme.colorScheme.onSurface
+                    )
                 }
             }
         }

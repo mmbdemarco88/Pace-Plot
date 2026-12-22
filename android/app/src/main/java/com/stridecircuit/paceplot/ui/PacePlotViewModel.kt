@@ -388,7 +388,21 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         generateRoute()
     }
 
-    fun generateRoute() {
+    private var aiRefreshSeed: Int = 0
+
+    fun refreshAiRoutes() {
+        aiRefreshSeed++
+        _uiState.update {
+            it.copy(
+                customWaypoints = emptyList(),
+                isEditRouteMode = false,
+                selectedRouteIndex = 0
+            )
+        }
+        generateRoute(notifyRefreshed = true)
+    }
+
+    fun generateRoute(notifyRefreshed: Boolean = false) {
         val state = _uiState.value
         val effectiveDistance = if (state.loopGoalMode == LoopGoalMode.TIME) {
             SafeRouteCalculator.distanceMilesForDuration(state.targetDurationMinutes, state.targetPaceSeconds)
@@ -419,7 +433,8 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                     targetDistanceMiles = effectiveDistance,
                     locationName = state.locationName,
                     surfaceStyle = state.surfaceStyle,
-                    targetPaceSeconds = state.targetPaceSeconds
+                    targetPaceSeconds = state.targetPaceSeconds,
+                    rotationSeed = aiRefreshSeed
                 )
                 val selectedIdx = state.selectedRouteIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0))
                 _uiState.update {
@@ -427,7 +442,8 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                         routeOptions = options,
                         selectedRouteIndex = selectedIdx,
                         activeRoute = options.getOrNull(selectedIdx),
-                        isGeneratingRoute = false
+                        isGeneratingRoute = false,
+                        statusBanner = if (notifyRefreshed) "Generated 3 fresh AI safe loops" else it.statusBanner
                     )
                 }
             }

@@ -45,14 +45,16 @@ class PacePlotRepository(
         targetDistanceMiles: Double,
         locationName: String,
         surfaceStyle: SurfaceStyle,
-        targetPaceSeconds: Int
+        targetPaceSeconds: Int,
+        rotationSeed: Int = 0
     ): List<PlannedRoute> {
         return routingClient.generateAiRouteOptions(
             origin = origin,
             targetDistanceMiles = targetDistanceMiles,
             locationName = locationName,
             surfaceStyle = surfaceStyle,
-            targetPaceSeconds = targetPaceSeconds
+            targetPaceSeconds = targetPaceSeconds,
+            rotationSeed = rotationSeed
         )
     }
 

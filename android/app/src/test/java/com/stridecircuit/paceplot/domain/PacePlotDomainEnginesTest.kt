@@ -109,4 +109,13 @@ class PacePlotDomainEnginesTest {
         // 30 min at 8'30"/mi (510 s/mi) = 3.5 miles
         assertEquals(3.5, SafeRouteCalculator.distanceMilesForDuration(30, 510), 0.01)
     }
+
+    @Test
+    fun rotationSeedProducesDistinctLoopAnchors() {
+        val origin = LatLngPoint(41.3857, -81.7058)
+        val seed0 = SafeRouteCalculator.generateLoopAnchors(origin, 3.1, variantIndex = 0, rotationSeed = 0)
+        val seed1 = SafeRouteCalculator.generateLoopAnchors(origin, 3.1, variantIndex = 0, rotationSeed = 1)
+        val diffMeters = GpsMathEngine.haversineDistanceMeters(seed0[1], seed1[1])
+        assertTrue("Expected rotated anchors to differ by > 100m, got $diffMeters", diffMeters > 100.0)
+    }
 }

@@ -40,7 +40,8 @@ class OsrmRoutingClient(
         targetDistanceMiles: Double,
         locationName: String,
         surfaceStyle: SurfaceStyle,
-        targetPaceSeconds: Int
+        targetPaceSeconds: Int,
+        rotationSeed: Int = 0
     ): List<PlannedRoute> = coroutineScope {
         val raw = (0..2).map { variant ->
             async {
@@ -50,7 +51,8 @@ class OsrmRoutingClient(
                     locationName = locationName,
                     surfaceStyle = surfaceStyle,
                     targetPaceSeconds = targetPaceSeconds,
-                    variantIndex = variant
+                    variantIndex = variant,
+                    rotationSeed = rotationSeed
                 )
             }
         }.awaitAll()
@@ -71,9 +73,15 @@ class OsrmRoutingClient(
         locationName: String,
         surfaceStyle: SurfaceStyle,
         targetPaceSeconds: Int,
-        variantIndex: Int = 0
+        variantIndex: Int = 0,
+        rotationSeed: Int = 0
     ): PlannedRoute {
-        val anchors = SafeRouteCalculator.generateLoopAnchors(origin, targetDistanceMiles, variantIndex)
+        val anchors = SafeRouteCalculator.generateLoopAnchors(
+            origin = origin,
+            targetDistanceMiles = targetDistanceMiles,
+            variantIndex = variantIndex,
+            rotationSeed = rotationSeed
+        )
         return routeAlongAnchors(
             anchors = anchors,
             origin = origin,

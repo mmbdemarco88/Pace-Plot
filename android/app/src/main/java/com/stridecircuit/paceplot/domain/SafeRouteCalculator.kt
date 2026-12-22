@@ -127,20 +127,33 @@ object SafeRouteCalculator {
     fun generateLoopAnchors(
         origin: LatLngPoint,
         targetDistanceMiles: Double,
-        variantIndex: Int = 0
+        variantIndex: Int = 0,
+        rotationSeed: Int = 0
     ): List<LatLngPoint> {
         val clampedMiles = targetDistanceMiles.coerceIn(0.5, 26.2)
         // OSRM street paths are typically ~1.35x longer than straight-line polygon perimeter.
         val perimeterMeters = (clampedMiles * GpsMathEngine.METERS_PER_MILE) / 1.35
         val radiusMeters = max(140.0, perimeterMeters / (2.0 * PI))
 
-        val baseAngleDeg = when (variantIndex % 3) {
+        val seedOffsetDeg = (rotationSeed * 43.0) % 360.0
+        val baseAngleDeg = (when (variantIndex % 3) {
             0 -> 25.0
             1 -> 145.0
             else -> 265.0
+        } + seedOffsetDeg) % 360.0
+
+        val spreadA = when (rotationSeed % 3) {
+            0 -> 115.0
+            1 -> 102.0
+            else -> 126.0
+        }
+        val spreadB = when (rotationSeed % 3) {
+            0 -> 230.0
+            1 -> 218.0
+            else -> 244.0
         }
 
-        val bearings = listOf(baseAngleDeg, baseAngleDeg + 115.0, baseAngleDeg + 230.0)
+        val bearings = listOf(baseAngleDeg, baseAngleDeg + spreadA, baseAngleDeg + spreadB)
         val waypoints = bearings.map { deg ->
             offsetCoordinate(origin, radiusMeters, deg)
         }
