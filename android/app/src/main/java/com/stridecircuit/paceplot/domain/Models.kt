@@ -42,7 +42,8 @@ data class PlannedRoute(
     val safety: SafetyBreakdown,
     val path: List<LatLngPoint>,
     val steps: List<RouteStep>,
-    val variantIndex: Int = 0
+    val variantIndex: Int = 0,
+    val aiTag: String = "AI Safe Loop"
 )
 
 data class WeatherSnapshot(

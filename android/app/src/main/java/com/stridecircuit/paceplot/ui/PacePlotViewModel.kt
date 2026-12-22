@@ -57,6 +57,8 @@ data class PacePlotUiState(
     val targetPaceSeconds: Int = 510, // 8'30"/mi
     val surfaceStyle: SurfaceStyle = SurfaceStyle.GREENWAYS,
     val variantIndex: Int = 0,
+    val routeOptions: List<PlannedRoute> = emptyList(),
+    val selectedRouteIndex: Int = 0,
     val activeRoute: PlannedRoute? = null,
     val isGeneratingRoute: Boolean = false,
     val isLocatingUser: Boolean = false,
@@ -317,7 +319,25 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         generateRoute()
     }
 
+    fun selectRouteOption(index: Int) {
+        val options = _uiState.value.routeOptions
+        if (index !in options.indices) return
+        _uiState.update {
+            it.copy(
+                selectedRouteIndex = index,
+                variantIndex = index,
+                activeRoute = options[index],
+                customWaypoints = emptyList()
+            )
+        }
+    }
+
     fun cycleRouteVariant() {
+        val options = _uiState.value.routeOptions
+        if (options.size > 1) {
+            selectRouteOption((_uiState.value.selectedRouteIndex + 1) % options.size)
+            return
+        }
         _uiState.update {
             it.copy(
                 variantIndex = (it.variantIndex + 1) % 3,
@@ -332,13 +352,22 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 isEditRouteMode = next,
-                statusBanner = if (next) "Tap anywhere on the map to reshape your loop" else null
+                statusBanner = null
             )
         }
     }
 
     fun addRouteWaypoint(point: LatLngPoint) {
-        val updated = (_uiState.value.customWaypoints + point).takeLast(6)
+        val current = _uiState.value.customWaypoints
+        // If user tapped close to an existing pin (<= 45m), remove that pin cleanly
+        val existingIndex = current.indexOfFirst {
+            GpsMathEngine.haversineDistanceMeters(it, point) <= 45.0
+        }
+        val updated = if (existingIndex >= 0) {
+            current.toMutableList().apply { removeAt(existingIndex) }
+        } else {
+            (current + point).takeLast(6)
+        }
         _uiState.update { it.copy(customWaypoints = updated) }
         generateRoute()
     }
@@ -368,16 +397,40 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isGeneratingRoute = true) }
-            val route = repository.generateLoop(
-                origin = state.origin,
-                targetDistanceMiles = effectiveDistance,
-                locationName = state.locationName,
-                surfaceStyle = state.surfaceStyle,
-                targetPaceSeconds = state.targetPaceSeconds,
-                variantIndex = state.variantIndex,
-                viaPoints = state.customWaypoints
-            )
-            _uiState.update { it.copy(activeRoute = route, isGeneratingRoute = false) }
+            if (state.customWaypoints.isNotEmpty()) {
+                val customRoute = repository.generateLoop(
+                    origin = state.origin,
+                    targetDistanceMiles = effectiveDistance,
+                    locationName = state.locationName,
+                    surfaceStyle = state.surfaceStyle,
+                    targetPaceSeconds = state.targetPaceSeconds,
+                    variantIndex = state.variantIndex,
+                    viaPoints = state.customWaypoints
+                )
+                _uiState.update {
+                    it.copy(
+                        activeRoute = customRoute,
+                        isGeneratingRoute = false
+                    )
+                }
+            } else {
+                val options = repository.generateAiRouteOptions(
+                    origin = state.origin,
+                    targetDistanceMiles = effectiveDistance,
+                    locationName = state.locationName,
+                    surfaceStyle = state.surfaceStyle,
+                    targetPaceSeconds = state.targetPaceSeconds
+                )
+                val selectedIdx = state.selectedRouteIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0))
+                _uiState.update {
+                    it.copy(
+                        routeOptions = options,
+                        selectedRouteIndex = selectedIdx,
+                        activeRoute = options.getOrNull(selectedIdx),
+                        isGeneratingRoute = false
+                    )
+                }
+            }
         }
     }
 

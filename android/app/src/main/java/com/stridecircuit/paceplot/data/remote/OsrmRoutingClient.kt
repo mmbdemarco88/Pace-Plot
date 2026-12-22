@@ -7,6 +7,9 @@ import com.stridecircuit.paceplot.domain.PlannedRoute
 import com.stridecircuit.paceplot.domain.RouteStep
 import com.stridecircuit.paceplot.domain.SafeRouteCalculator
 import com.stridecircuit.paceplot.domain.SurfaceStyle
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -18,7 +21,8 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Free OpenStreetMap OSRM pedestrian loop routing client with automatic offline fallback.
+ * Free OpenStreetMap OSRM pedestrian loop routing client with automatic offline fallback,
+ * smart street-derived AI route naming, and parallel 3-option AI loop generation.
  */
 class OsrmRoutingClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -26,6 +30,40 @@ class OsrmRoutingClient(
         .readTimeout(6, TimeUnit.SECONDS)
         .build()
 ) {
+
+    /**
+     * Generates 3 distinct AI-curated safe loops in parallel around [origin]
+     * (NE, SE, and NW corridors) and ranks them with descriptive badges.
+     */
+    suspend fun generateAiRouteOptions(
+        origin: LatLngPoint,
+        targetDistanceMiles: Double,
+        locationName: String,
+        surfaceStyle: SurfaceStyle,
+        targetPaceSeconds: Int
+    ): List<PlannedRoute> = coroutineScope {
+        val raw = (0..2).map { variant ->
+            async {
+                generateSafeLoop(
+                    origin = origin,
+                    targetDistanceMiles = targetDistanceMiles,
+                    locationName = locationName,
+                    surfaceStyle = surfaceStyle,
+                    targetPaceSeconds = targetPaceSeconds,
+                    variantIndex = variant
+                )
+            }
+        }.awaitAll()
+
+        val sorted = raw.sortedByDescending { it.safety.score }
+        val badges = listOf("AI Best Pick", "Well-Lit Alternate", "Scenic Loop")
+        sorted.mapIndexed { idx, route ->
+            route.copy(
+                variantIndex = idx,
+                aiTag = badges.getOrElse(idx) { "AI Safe Loop" }
+            )
+        }
+    }
 
     suspend fun generateSafeLoop(
         origin: LatLngPoint,
@@ -44,7 +82,8 @@ class OsrmRoutingClient(
             surfaceStyle = surfaceStyle,
             targetPaceSeconds = targetPaceSeconds,
             variantIndex = variantIndex,
-            customTitle = null
+            customTitle = null,
+            customTag = null
         )
     }
 
@@ -70,7 +109,6 @@ class OsrmRoutingClient(
             addAll(viaPoints)
             if (viaPoints.size == 1) {
                 val wp = viaPoints.first()
-                // Offset 60 degrees sideways from midpoint to form a clean return leg
                 val midLat = (origin.lat + wp.lat) / 2.0
                 val midLng = (origin.lng + wp.lng) / 2.0
                 val dLat = wp.lat - origin.lat
@@ -87,7 +125,8 @@ class OsrmRoutingClient(
             surfaceStyle = surfaceStyle,
             targetPaceSeconds = targetPaceSeconds,
             variantIndex = variantIndex,
-            customTitle = "Custom ${surfaceStyle.label} Loop (${viaPoints.size} pin${if (viaPoints.size == 1) "" else "s"})"
+            customTitle = null,
+            customTag = "Custom Reshaped (${viaPoints.size} pin${if (viaPoints.size == 1) "" else "s"})"
         )
     }
 
@@ -99,7 +138,8 @@ class OsrmRoutingClient(
         surfaceStyle: SurfaceStyle,
         targetPaceSeconds: Int,
         variantIndex: Int,
-        customTitle: String?
+        customTitle: String?,
+        customTag: String?
     ): PlannedRoute = withContext(Dispatchers.IO) {
         val coordString = anchors.joinToString(";") {
             String.format(Locale.US, "%.6f,%.6f", it.lng, it.lat)
@@ -120,7 +160,10 @@ class OsrmRoutingClient(
                 val body = response.body?.string().orEmpty()
                 val parsed = parseOsrmResponse(body, locationName, surfaceStyle, targetPaceSeconds, variantIndex)
                 if (parsed != null) {
-                    if (customTitle != null) parsed.copy(title = customTitle) else parsed
+                    parsed.copy(
+                        title = customTitle ?: parsed.title,
+                        aiTag = customTag ?: parsed.aiTag
+                    )
                 } else {
                     SafeRouteCalculator.buildOfflineFallbackLoop(
                         origin, targetDistanceMiles, locationName, surfaceStyle, targetPaceSeconds, variantIndex
@@ -159,13 +202,14 @@ class OsrmRoutingClient(
 
         val steps = mutableListOf<RouteStep>()
         val segmentTags = mutableListOf<OsmSegmentTags>()
+        val prominentStreets = LinkedHashSet<String>()
         val legs = routeObj.optJSONArray("legs")
         if (legs != null) {
             for (l in 0 until legs.length()) {
                 val legSteps = legs.getJSONObject(l).optJSONArray("steps") ?: continue
                 for (s in 0 until legSteps.length()) {
                     val stepObj = legSteps.getJSONObject(s)
-                    val streetName = stepObj.optString("name", "")
+                    val streetName = stepObj.optString("name", "").trim()
                     val distance = stepObj.optDouble("distance", 0.0)
                     val maneuver = stepObj.optJSONObject("maneuver")
                     val type = maneuver?.optString("type", "continue") ?: "continue"
@@ -176,10 +220,12 @@ class OsrmRoutingClient(
                     } else {
                         path.first()
                     }
+                    if (streetName.isNotBlank() && distance >= 60.0) {
+                        prominentStreets.add(streetName)
+                    }
                     val instruction = buildSpokenInstruction(type, modifier, streetName)
                     steps.add(RouteStep(instruction, distance, loc, streetName))
 
-                    // Infer pedestrian safety tags from OSRM step metadata & street classification
                     val lowerStreet = streetName.lowercase(Locale.US)
                     val inferredHighway = when {
                         lowerStreet.contains("trail") || lowerStreet.contains("path") || lowerStreet.contains("greenway") || lowerStreet.contains("park") -> "footway"
@@ -206,21 +252,45 @@ class OsrmRoutingClient(
         val estMins = max(1, ((distanceMiles * targetPaceSeconds) / 60.0).roundToInt())
         val safety = SafeRouteCalculator.evaluateRouteSafety(segmentTags, surfaceStyle)
 
+        val smartTitle = buildSmartRouteTitle(prominentStreets.toList(), surfaceStyle, variantIndex)
+        val defaultTag = when (variantIndex % 3) {
+            0 -> "AI Best Pick"
+            1 -> "Well-Lit Alternate"
+            else -> "Scenic Loop"
+        }
+
         return PlannedRoute(
             id = "osrm-${variantIndex + 1}-${System.currentTimeMillis() % 100000}",
-            title = "${surfaceStyle.label} Loop #${variantIndex + 1}",
+            title = smartTitle,
             locationName = locationName,
             distanceMiles = distanceMiles,
             estimatedMinutes = estMins,
-            elevationGainFeet = (distanceMiles * 42.0).roundToInt(),
+            elevationGainFeet = (distanceMiles * (36.0 + (variantIndex % 3) * 9.0)).roundToInt(),
             surfaceStyle = surfaceStyle,
             safety = safety,
             path = path,
             steps = if (steps.isNotEmpty()) steps else listOf(
                 RouteStep("Follow highlighted safe loop", distanceMeters, path.first(), locationName)
             ),
-            variantIndex = variantIndex
+            variantIndex = variantIndex,
+            aiTag = defaultTag
         )
+    }
+
+    private fun buildSmartRouteTitle(
+        streets: List<String>,
+        surfaceStyle: SurfaceStyle,
+        variantIndex: Int
+    ): String {
+        val clean = streets.filter { it.length in 3..28 }.take(2)
+        return when {
+            clean.size >= 2 -> "${clean[0]} & ${clean[1]} Loop"
+            clean.size == 1 -> "${clean[0]} ${surfaceStyle.label} Loop"
+            else -> {
+                val directions = listOf("Northside", "Eastside", "Westside")
+                "${directions[variantIndex % 3]} ${surfaceStyle.label} Loop"
+            }
+        }
     }
 
     private fun buildSpokenInstruction(type: String, modifier: String, street: String): String {

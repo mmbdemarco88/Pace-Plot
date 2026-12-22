@@ -25,6 +25,7 @@ import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
@@ -32,23 +33,30 @@ import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 
 private const val STYLE_OPENFREEMAP_LIBERTY = "https://tiles.openfreemap.org/styles/liberty"
+private const val PREVIEW_ROUTES_SOURCE_ID = "paceplot-preview-routes-source"
+private const val PREVIEW_ROUTES_LAYER_ID = "paceplot-preview-routes-layer"
 private const val ROUTE_SOURCE_ID = "paceplot-route-source"
 private const val ROUTE_GLOW_LAYER_ID = "paceplot-route-glow"
+private const val ROUTE_CASING_LAYER_ID = "paceplot-route-casing"
 private const val ROUTE_CORE_LAYER_ID = "paceplot-route-core"
 private const val WAYPOINTS_SOURCE_ID = "paceplot-waypoints-source"
-private const val WAYPOINTS_LAYER_ID = "paceplot-waypoints-circle"
+private const val WAYPOINTS_HALO_LAYER_ID = "paceplot-waypoints-halo"
+private const val WAYPOINTS_CIRCLE_LAYER_ID = "paceplot-waypoints-circle"
+private const val WAYPOINTS_LABEL_LAYER_ID = "paceplot-waypoints-label"
 private const val RUNNER_SOURCE_ID = "paceplot-runner-source"
+private const val RUNNER_HALO_LAYER_ID = "paceplot-runner-halo"
 private const val RUNNER_LAYER_ID = "paceplot-runner-circle"
 
 /**
  * Interactive MapLibre Native vector map rendering OpenStreetMap tiles ($0/mo, zero API key),
- * Pace Plot's glowing Terracotta route polyline, custom editable via-waypoint pins,
- * and the live runner GPS puck.
+ * alternate AI loop previews, crisp white-cased Terracotta active route, numbered Amber
+ * editable waypoint pins, and the Start/Live Runner marker.
  */
 @Composable
 fun MapLibreMapView(
     center: LatLngPoint,
     routePath: List<LatLngPoint>,
+    alternatePaths: List<List<LatLngPoint>> = emptyList(),
     runnerPoint: LatLngPoint?,
     customWaypoints: List<LatLngPoint> = emptyList(),
     isEditRouteMode: Boolean = false,
@@ -82,28 +90,29 @@ fun MapLibreMapView(
         }
     }
 
-    LaunchedEffect(mapLibreMap, styleReady, routePath, runnerPoint, center, customWaypoints) {
+    LaunchedEffect(mapLibreMap, styleReady, routePath, alternatePaths, runnerPoint, center, customWaypoints, isEditRouteMode) {
         val map = mapLibreMap ?: return@LaunchedEffect
         val style = map.style ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
 
+        updatePreviewRoutesOverlay(style, if (isEditRouteMode) emptyList() else alternatePaths)
         updateRouteOverlay(style, routePath)
         updateWaypointsOverlay(style, customWaypoints)
         updateRunnerPuck(style, runnerPoint ?: routePath.firstOrNull() ?: center)
 
         if (runnerPoint != null) {
             map.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(LatLng(runnerPoint.lat, runnerPoint.lng), 15.5)
+                CameraUpdateFactory.newLatLngZoom(LatLng(runnerPoint.lat, runnerPoint.lng), 15.8)
             )
-        } else if (routePath.size >= 2) {
+        } else if (!isEditRouteMode && routePath.size >= 2) {
             val boundsBuilder = LatLngBounds.Builder()
             routePath.forEach { boundsBuilder.include(LatLng(it.lat, it.lng)) }
             try {
-                map.animateCamera(CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), 96))
+                map.animateCamera(CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), 110))
             } catch (_: Exception) {
                 map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(center.lat, center.lng), 14.0))
             }
-        } else {
+        } else if (!isEditRouteMode) {
             map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(center.lat, center.lng), 14.0))
         }
     }
@@ -115,6 +124,7 @@ fun MapLibreMapView(
                     mapLibreMap = map
                     map.uiSettings.isCompassEnabled = true
                     map.uiSettings.isRotateGesturesEnabled = true
+                    map.uiSettings.isTiltGesturesEnabled = false
                     map.addOnMapClickListener { latLng ->
                         if (latestEditMode) {
                             latestOnMapTap(LatLngPoint(latLng.latitude, latLng.longitude))
@@ -135,6 +145,24 @@ fun MapLibreMapView(
 }
 
 private fun initOverlayLayers(style: Style) {
+    // 1. Alternate AI route previews (subtle dashed slate)
+    if (style.getSource(PREVIEW_ROUTES_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(PREVIEW_ROUTES_SOURCE_ID))
+    }
+    if (style.getLayer(PREVIEW_ROUTES_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(PREVIEW_ROUTES_LAYER_ID, PREVIEW_ROUTES_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor("#64748B"),
+                PropertyFactory.lineOpacity(0.42f),
+                PropertyFactory.lineWidth(3.5f),
+                PropertyFactory.lineDasharray(arrayOf(2.0f, 1.5f)),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+        )
+    }
+
+    // 2. Active selected route: soft halo + crisp white casing + vibrant Terracotta core
     if (style.getSource(ROUTE_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(ROUTE_SOURCE_ID))
     }
@@ -142,8 +170,19 @@ private fun initOverlayLayers(style: Style) {
         style.addLayer(
             LineLayer(ROUTE_GLOW_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor("#E15A2B"),
-                PropertyFactory.lineOpacity(0.28f),
-                PropertyFactory.lineWidth(12f),
+                PropertyFactory.lineOpacity(0.22f),
+                PropertyFactory.lineWidth(15f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+        )
+    }
+    if (style.getLayer(ROUTE_CASING_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(ROUTE_CASING_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor("#FFFFFF"),
+                PropertyFactory.lineOpacity(0.92f),
+                PropertyFactory.lineWidth(7.5f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
@@ -153,38 +192,81 @@ private fun initOverlayLayers(style: Style) {
         style.addLayer(
             LineLayer(ROUTE_CORE_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor("#E15A2B"),
-                PropertyFactory.lineWidth(5f),
+                PropertyFactory.lineWidth(4.8f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
         )
     }
+
+    // 3. Numbered custom Reshape waypoints (glow halo + solid amber circle + white number)
     if (style.getSource(WAYPOINTS_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(WAYPOINTS_SOURCE_ID))
     }
-    if (style.getLayer(WAYPOINTS_LAYER_ID) == null) {
+    if (style.getLayer(WAYPOINTS_HALO_LAYER_ID) == null) {
         style.addLayer(
-            CircleLayer(WAYPOINTS_LAYER_ID, WAYPOINTS_SOURCE_ID).withProperties(
+            CircleLayer(WAYPOINTS_HALO_LAYER_ID, WAYPOINTS_SOURCE_ID).withProperties(
                 PropertyFactory.circleColor("#F59E0B"),
+                PropertyFactory.circleOpacity(0.26f),
+                PropertyFactory.circleRadius(18f)
+            )
+        )
+    }
+    if (style.getLayer(WAYPOINTS_CIRCLE_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(WAYPOINTS_CIRCLE_LAYER_ID, WAYPOINTS_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor("#F59E0B"),
+                PropertyFactory.circleRadius(11.5f),
+                PropertyFactory.circleStrokeColor("#FFFFFF"),
+                PropertyFactory.circleStrokeWidth(2.8f)
+            )
+        )
+    }
+    if (style.getLayer(WAYPOINTS_LABEL_LAYER_ID) == null) {
+        style.addLayer(
+            SymbolLayer(WAYPOINTS_LABEL_LAYER_ID, WAYPOINTS_SOURCE_ID).withProperties(
+                PropertyFactory.textField("{pinNumber}"),
+                PropertyFactory.textColor("#FFFFFF"),
+                PropertyFactory.textSize(12f),
+                PropertyFactory.textAllowOverlap(true),
+                PropertyFactory.textIgnorePlacement(true)
+            )
+        )
+    }
+
+    // 4. Start / Live Runner GPS Puck (soft emerald pulse halo + solid emerald pin)
+    if (style.getSource(RUNNER_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(RUNNER_SOURCE_ID))
+    }
+    if (style.getLayer(RUNNER_HALO_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(RUNNER_HALO_LAYER_ID, RUNNER_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor("#10B981"),
+                PropertyFactory.circleOpacity(0.24f),
+                PropertyFactory.circleRadius(16f)
+            )
+        )
+    }
+    if (style.getLayer(RUNNER_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(RUNNER_LAYER_ID, RUNNER_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor("#10B981"),
                 PropertyFactory.circleRadius(8.5f),
                 PropertyFactory.circleStrokeColor("#FFFFFF"),
                 PropertyFactory.circleStrokeWidth(3f)
             )
         )
     }
-    if (style.getSource(RUNNER_SOURCE_ID) == null) {
-        style.addSource(GeoJsonSource(RUNNER_SOURCE_ID))
-    }
-    if (style.getLayer(RUNNER_LAYER_ID) == null) {
-        style.addLayer(
-            CircleLayer(RUNNER_LAYER_ID, RUNNER_SOURCE_ID).withProperties(
-                PropertyFactory.circleColor("#10B981"),
-                PropertyFactory.circleRadius(8f),
-                PropertyFactory.circleStrokeColor("#FFFFFF"),
-                PropertyFactory.circleStrokeWidth(3f)
-            )
-        )
-    }
+}
+
+private fun updatePreviewRoutesOverlay(style: Style, alternatePaths: List<List<LatLngPoint>>) {
+    val source = style.getSourceAs<GeoJsonSource>(PREVIEW_ROUTES_SOURCE_ID) ?: return
+    val features = alternatePaths
+        .filter { it.size >= 2 }
+        .map { path ->
+            Feature.fromGeometry(LineString.fromLngLats(path.map { Point.fromLngLat(it.lng, it.lat) }))
+        }
+    source.setGeoJson(FeatureCollection.fromFeatures(features))
 }
 
 private fun updateRouteOverlay(style: Style, routePath: List<LatLngPoint>) {
@@ -199,7 +281,11 @@ private fun updateRouteOverlay(style: Style, routePath: List<LatLngPoint>) {
 
 private fun updateWaypointsOverlay(style: Style, waypoints: List<LatLngPoint>) {
     val source = style.getSourceAs<GeoJsonSource>(WAYPOINTS_SOURCE_ID) ?: return
-    val features = waypoints.map { Feature.fromGeometry(Point.fromLngLat(it.lng, it.lat)) }
+    val features = waypoints.mapIndexed { idx, pt ->
+        Feature.fromGeometry(Point.fromLngLat(pt.lng, pt.lat)).apply {
+            addStringProperty("pinNumber", (idx + 1).toString())
+        }
+    }
     source.setGeoJson(FeatureCollection.fromFeatures(features))
 }
 

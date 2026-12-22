@@ -40,6 +40,22 @@ class PacePlotRepository(
     val runActivities: Flow<List<RunActivityEntity>> = db.runActivityDao().observeAll()
     val trainingCompletions: Flow<List<TrainingCompletionEntity>> = db.trainingCompletionDao().observeAll()
 
+    suspend fun generateAiRouteOptions(
+        origin: LatLngPoint,
+        targetDistanceMiles: Double,
+        locationName: String,
+        surfaceStyle: SurfaceStyle,
+        targetPaceSeconds: Int
+    ): List<PlannedRoute> {
+        return routingClient.generateAiRouteOptions(
+            origin = origin,
+            targetDistanceMiles = targetDistanceMiles,
+            locationName = locationName,
+            surfaceStyle = surfaceStyle,
+            targetPaceSeconds = targetPaceSeconds
+        )
+    }
+
     suspend fun generateLoop(
         origin: LatLngPoint,
         targetDistanceMiles: Double,
