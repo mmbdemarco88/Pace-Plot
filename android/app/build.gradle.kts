@@ -14,7 +14,7 @@ android {
         applicationId = "com.stridecircuit.paceplot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = System.getenv("PACEPLOT_VERSION_CODE")?.toIntOrNull() ?: 1
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -40,10 +40,26 @@ android {
         )
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("PACEPLOT_KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank()) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("PACEPLOT_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("PACEPLOT_KEY_ALIAS")
+                keyPassword = System.getenv("PACEPLOT_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            val hasReleaseKeystore = !System.getenv("PACEPLOT_KEYSTORE_PATH").isNullOrBlank()
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
