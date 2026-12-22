@@ -8,12 +8,12 @@ plugins {
 
 android {
     namespace = "com.stridecircuit.paceplot"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.stridecircuit.paceplot"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = System.getenv("PACEPLOT_VERSION_CODE")?.toIntOrNull() ?: 101
         versionName = System.getenv("PACEPLOT_VERSION_NAME") ?: "3.0.0"
 

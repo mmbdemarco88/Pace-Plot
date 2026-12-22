@@ -93,5 +93,5 @@ jobs:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
           packageName: com.stridecircuit.paceplot
           releaseFiles: PacePlot-release.aab
-          track: internal
+          tracks: internal
           status: completed
