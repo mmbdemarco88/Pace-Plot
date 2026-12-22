@@ -6,6 +6,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -26,6 +27,7 @@ import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
+import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 
@@ -33,18 +35,24 @@ private const val STYLE_OPENFREEMAP_LIBERTY = "https://tiles.openfreemap.org/sty
 private const val ROUTE_SOURCE_ID = "paceplot-route-source"
 private const val ROUTE_GLOW_LAYER_ID = "paceplot-route-glow"
 private const val ROUTE_CORE_LAYER_ID = "paceplot-route-core"
+private const val WAYPOINTS_SOURCE_ID = "paceplot-waypoints-source"
+private const val WAYPOINTS_LAYER_ID = "paceplot-waypoints-circle"
 private const val RUNNER_SOURCE_ID = "paceplot-runner-source"
 private const val RUNNER_LAYER_ID = "paceplot-runner-circle"
 
 /**
  * Interactive MapLibre Native vector map rendering OpenStreetMap tiles ($0/mo, zero API key),
- * Pace Plot's glowing Terracotta route polyline, and the live runner GPS puck.
+ * Pace Plot's glowing Terracotta route polyline, custom editable via-waypoint pins,
+ * and the live runner GPS puck.
  */
 @Composable
 fun MapLibreMapView(
     center: LatLngPoint,
     routePath: List<LatLngPoint>,
     runnerPoint: LatLngPoint?,
+    customWaypoints: List<LatLngPoint> = emptyList(),
+    isEditRouteMode: Boolean = false,
+    onMapTap: (LatLngPoint) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -52,6 +60,9 @@ fun MapLibreMapView(
     val mapView = remember { MapView(context) }
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var styleReady by remember { mutableStateOf(false) }
+
+    val latestEditMode by rememberUpdatedState(isEditRouteMode)
+    val latestOnMapTap by rememberUpdatedState(onMapTap)
 
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
@@ -71,12 +82,13 @@ fun MapLibreMapView(
         }
     }
 
-    LaunchedEffect(mapLibreMap, styleReady, routePath, runnerPoint, center) {
+    LaunchedEffect(mapLibreMap, styleReady, routePath, runnerPoint, center, customWaypoints) {
         val map = mapLibreMap ?: return@LaunchedEffect
         val style = map.style ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
 
         updateRouteOverlay(style, routePath)
+        updateWaypointsOverlay(style, customWaypoints)
         updateRunnerPuck(style, runnerPoint ?: routePath.firstOrNull() ?: center)
 
         if (runnerPoint != null) {
@@ -103,6 +115,14 @@ fun MapLibreMapView(
                     mapLibreMap = map
                     map.uiSettings.isCompassEnabled = true
                     map.uiSettings.isRotateGesturesEnabled = true
+                    map.addOnMapClickListener { latLng ->
+                        if (latestEditMode) {
+                            latestOnMapTap(LatLngPoint(latLng.latitude, latLng.longitude))
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     map.setStyle(Style.Builder().fromUri(STYLE_OPENFREEMAP_LIBERTY)) { style ->
                         initOverlayLayers(style)
                         styleReady = true
@@ -139,6 +159,19 @@ private fun initOverlayLayers(style: Style) {
             )
         )
     }
+    if (style.getSource(WAYPOINTS_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(WAYPOINTS_SOURCE_ID))
+    }
+    if (style.getLayer(WAYPOINTS_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(WAYPOINTS_LAYER_ID, WAYPOINTS_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor("#F59E0B"),
+                PropertyFactory.circleRadius(8.5f),
+                PropertyFactory.circleStrokeColor("#FFFFFF"),
+                PropertyFactory.circleStrokeWidth(3f)
+            )
+        )
+    }
     if (style.getSource(RUNNER_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(RUNNER_SOURCE_ID))
     }
@@ -162,6 +195,12 @@ private fun updateRouteOverlay(style: Style, routePath: List<LatLngPoint>) {
     }
     val points = routePath.map { Point.fromLngLat(it.lng, it.lat) }
     source.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(points)))
+}
+
+private fun updateWaypointsOverlay(style: Style, waypoints: List<LatLngPoint>) {
+    val source = style.getSourceAs<GeoJsonSource>(WAYPOINTS_SOURCE_ID) ?: return
+    val features = waypoints.map { Feature.fromGeometry(Point.fromLngLat(it.lng, it.lat)) }
+    source.setGeoJson(FeatureCollection.fromFeatures(features))
 }
 
 private fun updateRunnerPuck(style: Style, point: LatLngPoint) {

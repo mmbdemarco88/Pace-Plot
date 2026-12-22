@@ -110,6 +110,16 @@ object SafeRouteCalculator {
     }
 
     /**
+     * Converts a desired run duration (minutes) and target pace (seconds/mile) into a target loop distance.
+     */
+    fun distanceMilesForDuration(durationMinutes: Int, paceSecondsPerMile: Int): Double {
+        val safeMinutes = durationMinutes.coerceIn(5, 240)
+        val safePace = paceSecondsPerMile.coerceIn(300, 1200)
+        val miles = (safeMinutes * 60.0) / safePace.toDouble()
+        return ((miles * 10.0).roundToInt() / 10.0).coerceIn(0.5, 26.2)
+    }
+
+    /**
      * Generates closed-loop anchor points (start -> wp1 -> wp2 -> wp3 -> start)
      * sized so the snapped OSRM foot loop approximates [targetDistanceMiles].
      * [variantIndex] rotates the loop compass bearing (0 = NE, 1 = SE, 2 = NW).

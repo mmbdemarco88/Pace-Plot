@@ -6,6 +6,11 @@ enum class SurfaceStyle(val label: String, val osmHint: String) {
     LIT_TRAILS("Lit Trails", "lit=yes")
 }
 
+enum class LoopGoalMode(val label: String) {
+    DISTANCE("By Distance"),
+    TIME("By Time")
+}
+
 data class LatLngPoint(
     val lat: Double,
     val lng: Double

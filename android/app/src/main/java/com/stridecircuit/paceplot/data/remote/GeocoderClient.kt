@@ -56,6 +56,39 @@ class GeocoderClient(
         }
     }
 
+    suspend fun reverseGeocode(point: LatLngPoint): String = withContext(Dispatchers.IO) {
+        val lat = String.format(java.util.Locale.US, "%.5f", point.lat)
+        val lng = String.format(java.util.Locale.US, "%.5f", point.lng)
+        try {
+            val url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&lat=$lat&lon=$lng"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "PacePlotAndroid/1.0 (com.stridecircuit.paceplot)")
+                .header("Accept-Language", "en-US,en")
+                .build()
+            httpClient.newCall(req).execute().use { res ->
+                if (res.isSuccessful) {
+                    val obj = JSONObject(res.body?.string().orEmpty())
+                    val addr = obj.optJSONObject("address")
+                    if (addr != null) {
+                        val road = addr.optString("road").ifBlank { addr.optString("neighbourhood") }
+                        val city = addr.optString("city")
+                            .ifBlank { addr.optString("town") }
+                            .ifBlank { addr.optString("suburb") }
+                        val formatted = listOf(road, city).filter { it.isNotBlank() }.joinToString(", ")
+                        if (formatted.isNotBlank()) return@withContext formatted
+                    }
+                    val display = obj.optString("display_name")
+                    if (display.isNotBlank()) {
+                        return@withContext display.split(",").take(2).joinToString(", ") { it.trim() }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        "My Current Location"
+    }
+
     private fun parsePhoton(body: String): List<GeocodedPlace> {
         if (body.isBlank()) return emptyList()
         val features = JSONObject(body).optJSONArray("features") ?: return emptyList()

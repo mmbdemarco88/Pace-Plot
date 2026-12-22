@@ -34,8 +34,73 @@ class OsrmRoutingClient(
         surfaceStyle: SurfaceStyle,
         targetPaceSeconds: Int,
         variantIndex: Int = 0
-    ): PlannedRoute = withContext(Dispatchers.IO) {
+    ): PlannedRoute {
         val anchors = SafeRouteCalculator.generateLoopAnchors(origin, targetDistanceMiles, variantIndex)
+        return routeAlongAnchors(
+            anchors = anchors,
+            origin = origin,
+            targetDistanceMiles = targetDistanceMiles,
+            locationName = locationName,
+            surfaceStyle = surfaceStyle,
+            targetPaceSeconds = targetPaceSeconds,
+            variantIndex = variantIndex,
+            customTitle = null
+        )
+    }
+
+    /**
+     * Reshapes the closed pedestrian loop to pass through user-tapped map waypoints.
+     * If a single waypoint is tapped, automatically adds a complementary return anchor
+     * so the route stays a true loop instead of a flat out-and-back.
+     */
+    suspend fun generateCustomWaypointLoop(
+        origin: LatLngPoint,
+        viaPoints: List<LatLngPoint>,
+        targetDistanceMiles: Double,
+        locationName: String,
+        surfaceStyle: SurfaceStyle,
+        targetPaceSeconds: Int,
+        variantIndex: Int = 0
+    ): PlannedRoute {
+        if (viaPoints.isEmpty()) {
+            return generateSafeLoop(origin, targetDistanceMiles, locationName, surfaceStyle, targetPaceSeconds, variantIndex)
+        }
+        val anchors = buildList {
+            add(origin)
+            addAll(viaPoints)
+            if (viaPoints.size == 1) {
+                val wp = viaPoints.first()
+                // Offset 60 degrees sideways from midpoint to form a clean return leg
+                val midLat = (origin.lat + wp.lat) / 2.0
+                val midLng = (origin.lng + wp.lng) / 2.0
+                val dLat = wp.lat - origin.lat
+                val dLng = wp.lng - origin.lng
+                add(LatLngPoint(midLat - dLng * 0.45, midLng + dLat * 0.45))
+            }
+            add(origin)
+        }
+        return routeAlongAnchors(
+            anchors = anchors,
+            origin = origin,
+            targetDistanceMiles = targetDistanceMiles,
+            locationName = locationName,
+            surfaceStyle = surfaceStyle,
+            targetPaceSeconds = targetPaceSeconds,
+            variantIndex = variantIndex,
+            customTitle = "Custom ${surfaceStyle.label} Loop (${viaPoints.size} pin${if (viaPoints.size == 1) "" else "s"})"
+        )
+    }
+
+    private suspend fun routeAlongAnchors(
+        anchors: List<LatLngPoint>,
+        origin: LatLngPoint,
+        targetDistanceMiles: Double,
+        locationName: String,
+        surfaceStyle: SurfaceStyle,
+        targetPaceSeconds: Int,
+        variantIndex: Int,
+        customTitle: String?
+    ): PlannedRoute = withContext(Dispatchers.IO) {
         val coordString = anchors.joinToString(";") {
             String.format(Locale.US, "%.6f,%.6f", it.lng, it.lat)
         }
@@ -53,10 +118,14 @@ class OsrmRoutingClient(
                     )
                 }
                 val body = response.body?.string().orEmpty()
-                parseOsrmResponse(body, locationName, surfaceStyle, targetPaceSeconds, variantIndex)
-                    ?: SafeRouteCalculator.buildOfflineFallbackLoop(
+                val parsed = parseOsrmResponse(body, locationName, surfaceStyle, targetPaceSeconds, variantIndex)
+                if (parsed != null) {
+                    if (customTitle != null) parsed.copy(title = customTitle) else parsed
+                } else {
+                    SafeRouteCalculator.buildOfflineFallbackLoop(
                         origin, targetDistanceMiles, locationName, surfaceStyle, targetPaceSeconds, variantIndex
                     )
+                }
             }
         } catch (_: Exception) {
             SafeRouteCalculator.buildOfflineFallbackLoop(

@@ -20,10 +20,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DirectionsRun
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DirectionsRun
+import androidx.compose.material.icons.filled.EditLocationAlt
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -31,14 +36,15 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -59,6 +65,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.stridecircuit.paceplot.domain.GeocodedPlace
 import com.stridecircuit.paceplot.domain.GpsMathEngine
+import com.stridecircuit.paceplot.domain.LatLngPoint
+import com.stridecircuit.paceplot.domain.LoopGoalMode
 import com.stridecircuit.paceplot.domain.RunTelemetry
 import com.stridecircuit.paceplot.domain.SurfaceStyle
 import com.stridecircuit.paceplot.ui.PacePlotUiState
@@ -78,10 +86,19 @@ fun PlannerScreen(
     liveHrBpm: Int?,
     onSearchQueryChange: (String) -> Unit,
     onSelectPlace: (GeocodedPlace) -> Unit,
+    onUseMyLocation: () -> Unit,
+    onGoalModeChange: (LoopGoalMode) -> Unit,
     onDistanceChange: (Double) -> Unit,
     onDistanceChangeFinished: () -> Unit,
+    onDurationChange: (Int) -> Unit,
+    onDurationChangeFinished: () -> Unit,
+    onPaceChange: (Int) -> Unit,
     onSurfaceChange: (SurfaceStyle) -> Unit,
     onCycleVariant: () -> Unit,
+    onToggleEditRouteMode: () -> Unit,
+    onMapTapWaypoint: (LatLngPoint) -> Unit,
+    onUndoWaypoint: () -> Unit,
+    onClearWaypoints: () -> Unit,
     onSaveRoute: () -> Unit,
     onExportGpx: () -> Unit,
     onStartNav: (simulate: Boolean) -> Unit,
@@ -90,20 +107,22 @@ fun PlannerScreen(
     onStopRun: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top Map Container with floating search bar & weather pill
+        // Top Map Container with search bar, weather pill, Reshape on Map pill, and My Location FAB
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(if (telemetry.isNavigating) 0.56f else 0.46f)
+                .weight(if (telemetry.isNavigating) 0.56f else 0.45f)
         ) {
             MapLibreMapView(
                 center = state.origin,
                 routePath = state.activeRoute?.path.orEmpty(),
                 runnerPoint = if (telemetry.isNavigating) telemetry.currentPoint else null,
+                customWaypoints = state.customWaypoints,
+                isEditRouteMode = state.isEditRouteMode && !telemetry.isNavigating,
+                onMapTap = onMapTapWaypoint,
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Floating Search + Weather overlay when planning
             if (!telemetry.isNavigating) {
                 Column(
                     modifier = Modifier
@@ -200,6 +219,96 @@ fun PlannerScreen(
                         }
                     }
                 }
+
+                // Bottom-left Map Controls: Reshape Route on Map + Undo/Reset
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 12.dp, bottom = 12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (state.isEditRouteMode) Terracotta else MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.clickable { onToggleEditRouteMode() }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.EditLocationAlt,
+                                contentDescription = "Reshape Route",
+                                tint = if (state.isEditRouteMode) Color.White else Terracotta,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (state.isEditRouteMode) "Tap Map to Pull Route" else "Reshape on Map",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (state.isEditRouteMode) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    if (state.customWaypoints.isNotEmpty()) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                            shadowElevation = 6.dp
+                        ) {
+                            IconButton(onClick = onUndoWaypoint, modifier = Modifier.size(38.dp)) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Undo,
+                                    contentDescription = "Undo Waypoint",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                            shadowElevation = 6.dp
+                        ) {
+                            IconButton(onClick = onClearWaypoints, modifier = Modifier.size(38.dp)) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Reset Custom Route",
+                                    tint = CrimsonSos,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Bottom-right Floating "My Location" Button
+                FloatingActionButton(
+                    onClick = onUseMyLocation,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = Terracotta,
+                    elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 6.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 12.dp)
+                        .size(48.dp)
+                ) {
+                    if (state.isLocatingUser) {
+                        CircularProgressIndicator(
+                            color = Terracotta,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    } else {
+                        Icon(
+                            Icons.Default.MyLocation,
+                            contentDescription = "My Location",
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
             } else {
                 // Active Turn-by-Turn Banner overlay
                 Surface(
@@ -262,7 +371,7 @@ fun PlannerScreen(
             shadowElevation = 10.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(if (telemetry.isNavigating) 0.44f else 0.54f)
+                .weight(if (telemetry.isNavigating) 0.44f else 0.55f)
         ) {
             if (telemetry.isNavigating) {
                 ActiveRunHud(
@@ -275,8 +384,12 @@ fun PlannerScreen(
             } else {
                 RoutePlannerControls(
                     state = state,
+                    onGoalModeChange = onGoalModeChange,
                     onDistanceChange = onDistanceChange,
                     onDistanceChangeFinished = onDistanceChangeFinished,
+                    onDurationChange = onDurationChange,
+                    onDurationChangeFinished = onDurationChangeFinished,
+                    onPaceChange = onPaceChange,
                     onSurfaceChange = onSurfaceChange,
                     onCycleVariant = onCycleVariant,
                     onSaveRoute = onSaveRoute,
@@ -292,8 +405,12 @@ fun PlannerScreen(
 @Composable
 private fun RoutePlannerControls(
     state: PacePlotUiState,
+    onGoalModeChange: (LoopGoalMode) -> Unit,
     onDistanceChange: (Double) -> Unit,
     onDistanceChangeFinished: () -> Unit,
+    onDurationChange: (Int) -> Unit,
+    onDurationChangeFinished: () -> Unit,
+    onPaceChange: (Int) -> Unit,
     onSurfaceChange: (SurfaceStyle) -> Unit,
     onCycleVariant: () -> Unit,
     onSaveRoute: () -> Unit,
@@ -306,7 +423,7 @@ private fun RoutePlannerControls(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (state.isGeneratingRoute) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Terracotta)
@@ -367,26 +484,81 @@ private fun RoutePlannerControls(
             }
         }
 
-        // Target Distance Slider
-        Column {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Target Loop Distance", style = MaterialTheme.typography.labelLarge)
-                Text(
-                    text = String.format(Locale.US, "%.1f mi", state.targetDistanceMiles),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontFamily = FontFamily.Monospace,
-                    color = Terracotta
+        // By Distance vs By Time Mode Toggle
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            LoopGoalMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.loopGoalMode == mode,
+                    onClick = { onGoalModeChange(mode) },
+                    label = { Text(mode.label) },
+                    modifier = Modifier.weight(1f)
                 )
             }
-            Slider(
-                value = state.targetDistanceMiles.toFloat(),
-                onValueChange = { onDistanceChange(it.toDouble()) },
-                onValueChangeFinished = onDistanceChangeFinished,
-                valueRange = 1.0f..15.0f
-            )
+        }
+
+        // Distance Slider OR Time Slider + Pace Selector
+        if (state.loopGoalMode == LoopGoalMode.DISTANCE) {
+            Column {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Target Loop Distance", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = String.format(Locale.US, "%.1f mi", state.targetDistanceMiles),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = FontFamily.Monospace,
+                        color = Terracotta
+                    )
+                }
+                Slider(
+                    value = state.targetDistanceMiles.toFloat(),
+                    onValueChange = { onDistanceChange(it.toDouble()) },
+                    onValueChangeFinished = onDistanceChangeFinished,
+                    valueRange = 1.0f..15.0f
+                )
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Target Run Time", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "%d min (~%.1f mi)",
+                            state.targetDurationMinutes,
+                            state.targetDistanceMiles
+                        ),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = FontFamily.Monospace,
+                        color = Terracotta
+                    )
+                }
+                Slider(
+                    value = state.targetDurationMinutes.toFloat(),
+                    onValueChange = { onDurationChange(it.roundToInt()) },
+                    onValueChangeFinished = onDurationChangeFinished,
+                    valueRange = 10f..120f
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(450 to "7'30\"", 510 to "8'30\"", 570 to "9'30\"", 630 to "10'30\"", 720 to "12'00\"").forEach { (sec, label) ->
+                        FilterChip(
+                            selected = state.targetPaceSeconds == sec,
+                            onClick = { onPaceChange(sec) },
+                            label = { Text("$label/mi") }
+                        )
+                    }
+                }
+            }
         }
 
         // Surface Style Chips
@@ -447,7 +619,7 @@ private fun RoutePlannerControls(
                     .weight(1.4f)
                     .height(50.dp)
             ) {
-                Icon(Icons.Default.DirectionsRun, contentDescription = null)
+                Icon(Icons.AutoMirrored.Filled.DirectionsRun, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text("Start Voice Nav", fontWeight = FontWeight.Bold)
             }
@@ -530,7 +702,7 @@ private fun ActiveRunHud(
                 modifier = Modifier.height(50.dp)
             ) {
                 Icon(
-                    if (telemetry.isVoiceMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                    if (telemetry.isVoiceMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                     contentDescription = "Toggle Voice"
                 )
             }

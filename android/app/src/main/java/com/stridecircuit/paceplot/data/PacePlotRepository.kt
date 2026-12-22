@@ -46,19 +46,34 @@ class PacePlotRepository(
         locationName: String,
         surfaceStyle: SurfaceStyle,
         targetPaceSeconds: Int,
-        variantIndex: Int = 0
+        variantIndex: Int = 0,
+        viaPoints: List<LatLngPoint> = emptyList()
     ): PlannedRoute {
-        return routingClient.generateSafeLoop(
-            origin = origin,
-            targetDistanceMiles = targetDistanceMiles,
-            locationName = locationName,
-            surfaceStyle = surfaceStyle,
-            targetPaceSeconds = targetPaceSeconds,
-            variantIndex = variantIndex
-        )
+        return if (viaPoints.isEmpty()) {
+            routingClient.generateSafeLoop(
+                origin = origin,
+                targetDistanceMiles = targetDistanceMiles,
+                locationName = locationName,
+                surfaceStyle = surfaceStyle,
+                targetPaceSeconds = targetPaceSeconds,
+                variantIndex = variantIndex
+            )
+        } else {
+            routingClient.generateCustomWaypointLoop(
+                origin = origin,
+                viaPoints = viaPoints,
+                targetDistanceMiles = targetDistanceMiles,
+                locationName = locationName,
+                surfaceStyle = surfaceStyle,
+                targetPaceSeconds = targetPaceSeconds,
+                variantIndex = variantIndex
+            )
+        }
     }
 
     suspend fun searchPlaces(query: String): List<GeocodedPlace> = geocoderClient.searchPlaces(query)
+
+    suspend fun reverseGeocode(point: LatLngPoint): String = geocoderClient.reverseGeocode(point)
 
     suspend fun fetchWeather(point: LatLngPoint): WeatherSnapshot = weatherClient.fetchWeather(point)
 

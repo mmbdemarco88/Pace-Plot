@@ -101,4 +101,12 @@ class PacePlotDomainEnginesTest {
         assertEquals(TrainingGoal.HALF, plan.goal)
         assertEquals(13.1, plan.weeks.last().days.last().distanceMiles, 0.01)
     }
+
+    @Test
+    fun distanceForDurationComputesExpectedMiles() {
+        // 30 min at 10'00"/mi (600 s/mi) = 3.0 miles
+        assertEquals(3.0, SafeRouteCalculator.distanceMilesForDuration(30, 600), 0.01)
+        // 30 min at 8'30"/mi (510 s/mi) = 3.5 miles
+        assertEquals(3.5, SafeRouteCalculator.distanceMilesForDuration(30, 510), 0.01)
+    }
 }

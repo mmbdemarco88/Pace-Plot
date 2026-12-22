@@ -17,9 +17,11 @@ import com.stridecircuit.paceplot.domain.BeaconState
 import com.stridecircuit.paceplot.domain.GeocodedPlace
 import com.stridecircuit.paceplot.domain.GpsMathEngine
 import com.stridecircuit.paceplot.domain.LatLngPoint
+import com.stridecircuit.paceplot.domain.LoopGoalMode
 import com.stridecircuit.paceplot.domain.PlannedRoute
 import com.stridecircuit.paceplot.domain.RaceEvent
 import com.stridecircuit.paceplot.domain.RunTelemetry
+import com.stridecircuit.paceplot.domain.SafeRouteCalculator
 import com.stridecircuit.paceplot.domain.SubscriptionStatus
 import com.stridecircuit.paceplot.domain.SurfaceStyle
 import com.stridecircuit.paceplot.domain.TrainingGoal
@@ -28,6 +30,7 @@ import com.stridecircuit.paceplot.domain.TrainingPlanGenerator
 import com.stridecircuit.paceplot.domain.WeatherSnapshot
 import com.stridecircuit.paceplot.service.BleHeartRateManager
 import com.stridecircuit.paceplot.service.BleHeartRateState
+import com.stridecircuit.paceplot.service.CurrentLocationProvider
 import com.stridecircuit.paceplot.service.HealthConnectAvailability
 import com.stridecircuit.paceplot.service.HealthConnectManager
 import com.stridecircuit.paceplot.service.NavigationService
@@ -48,12 +51,17 @@ import kotlin.math.roundToInt
 data class PacePlotUiState(
     val origin: LatLngPoint = LatLngPoint(41.3857, -81.7058), // Parma / Cleveland metro default
     val locationName: String = "Parma Park Greenway",
+    val loopGoalMode: LoopGoalMode = LoopGoalMode.DISTANCE,
     val targetDistanceMiles: Double = 3.1,
+    val targetDurationMinutes: Int = 30,
     val targetPaceSeconds: Int = 510, // 8'30"/mi
     val surfaceStyle: SurfaceStyle = SurfaceStyle.GREENWAYS,
     val variantIndex: Int = 0,
     val activeRoute: PlannedRoute? = null,
     val isGeneratingRoute: Boolean = false,
+    val isLocatingUser: Boolean = false,
+    val isEditRouteMode: Boolean = false,
+    val customWaypoints: List<LatLngPoint> = emptyList(),
     val searchQuery: String = "",
     val searchResults: List<GeocodedPlace> = emptyList(),
     val isSearching: Boolean = false,
@@ -75,6 +83,7 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     private val repository = app.repository
     private val voiceEngine = VoiceGuidanceEngine(application)
     private val googleSignInManager = GoogleSignInManager()
+    private val currentLocationProvider = CurrentLocationProvider(application)
     val bleHeartRateManager = BleHeartRateManager(application)
     val healthConnectManager = HealthConnectManager(application)
 
@@ -204,25 +213,102 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                 locationName = place.displayName,
                 searchQuery = "",
                 searchResults = emptyList(),
-                variantIndex = 0
+                variantIndex = 0,
+                customWaypoints = emptyList(),
+                isEditRouteMode = false
             )
         }
         generateRoute()
         refreshWeather()
     }
 
+    fun useMyLocation() {
+        if (_uiState.value.isLocatingUser) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLocatingUser = true) }
+            val fix = currentLocationProvider.fetchCurrentLocation()
+            if (fix == null) {
+                _uiState.update {
+                    it.copy(
+                        isLocatingUser = false,
+                        statusBanner = "Could not get GPS fix — check Location is turned on"
+                    )
+                }
+                return@launch
+            }
+            val label = repository.reverseGeocode(fix)
+            _uiState.update {
+                it.copy(
+                    origin = fix,
+                    locationName = label,
+                    searchQuery = "",
+                    searchResults = emptyList(),
+                    variantIndex = 0,
+                    customWaypoints = emptyList(),
+                    isEditRouteMode = false,
+                    isLocatingUser = false,
+                    statusBanner = "Centered on $label"
+                )
+            }
+            generateRoute()
+            refreshWeather()
+        }
+    }
+
+    fun setLoopGoalMode(mode: LoopGoalMode) {
+        _uiState.update { state ->
+            val updatedDist = if (mode == LoopGoalMode.TIME) {
+                SafeRouteCalculator.distanceMilesForDuration(state.targetDurationMinutes, state.targetPaceSeconds)
+            } else {
+                state.targetDistanceMiles
+            }
+            state.copy(
+                loopGoalMode = mode,
+                targetDistanceMiles = updatedDist,
+                customWaypoints = emptyList()
+            )
+        }
+        generateRoute()
+    }
+
     fun updateTargetDistance(miles: Double) {
         val rounded = (miles * 10.0).roundToInt() / 10.0
-        _uiState.update { it.copy(targetDistanceMiles = rounded.coerceIn(0.5, 26.2)) }
+        _uiState.update {
+            it.copy(
+                targetDistanceMiles = rounded.coerceIn(0.5, 26.2),
+                customWaypoints = emptyList()
+            )
+        }
+    }
+
+    fun updateTargetDurationMinutes(minutes: Int) {
+        val clamped = minutes.coerceIn(10, 120)
+        _uiState.update { state ->
+            val miles = SafeRouteCalculator.distanceMilesForDuration(clamped, state.targetPaceSeconds)
+            state.copy(
+                targetDurationMinutes = clamped,
+                targetDistanceMiles = miles,
+                customWaypoints = emptyList()
+            )
+        }
     }
 
     fun updateTargetPace(secondsPerMile: Int) {
         val clamped = secondsPerMile.coerceIn(330, 840)
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val updatedDist = if (state.loopGoalMode == LoopGoalMode.TIME) {
+                SafeRouteCalculator.distanceMilesForDuration(state.targetDurationMinutes, clamped)
+            } else {
+                state.targetDistanceMiles
+            }
+            state.copy(
                 targetPaceSeconds = clamped,
-                trainingPlan = TrainingPlanGenerator.generate4WeekPlan(it.selectedTrainingGoal, clamped)
+                targetDistanceMiles = updatedDist,
+                trainingPlan = TrainingPlanGenerator.generate4WeekPlan(state.selectedTrainingGoal, clamped)
             )
+        }
+        if (_uiState.value.loopGoalMode == LoopGoalMode.TIME) {
+            generateRoute()
         }
     }
 
@@ -232,21 +318,64 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cycleRouteVariant() {
-        _uiState.update { it.copy(variantIndex = (it.variantIndex + 1) % 3) }
+        _uiState.update {
+            it.copy(
+                variantIndex = (it.variantIndex + 1) % 3,
+                customWaypoints = emptyList()
+            )
+        }
+        generateRoute()
+    }
+
+    fun toggleEditRouteMode() {
+        val next = !_uiState.value.isEditRouteMode
+        _uiState.update {
+            it.copy(
+                isEditRouteMode = next,
+                statusBanner = if (next) "Tap anywhere on the map to reshape your loop" else null
+            )
+        }
+    }
+
+    fun addRouteWaypoint(point: LatLngPoint) {
+        val updated = (_uiState.value.customWaypoints + point).takeLast(6)
+        _uiState.update { it.copy(customWaypoints = updated) }
+        generateRoute()
+    }
+
+    fun undoLastWaypoint() {
+        val current = _uiState.value.customWaypoints
+        if (current.isEmpty()) return
+        _uiState.update { it.copy(customWaypoints = current.dropLast(1)) }
+        generateRoute()
+    }
+
+    fun clearWaypoints() {
+        if (_uiState.value.customWaypoints.isEmpty()) {
+            _uiState.update { it.copy(isEditRouteMode = false) }
+            return
+        }
+        _uiState.update { it.copy(customWaypoints = emptyList(), isEditRouteMode = false) }
         generateRoute()
     }
 
     fun generateRoute() {
         val state = _uiState.value
+        val effectiveDistance = if (state.loopGoalMode == LoopGoalMode.TIME) {
+            SafeRouteCalculator.distanceMilesForDuration(state.targetDurationMinutes, state.targetPaceSeconds)
+        } else {
+            state.targetDistanceMiles
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isGeneratingRoute = true) }
             val route = repository.generateLoop(
                 origin = state.origin,
-                targetDistanceMiles = state.targetDistanceMiles,
+                targetDistanceMiles = effectiveDistance,
                 locationName = state.locationName,
                 surfaceStyle = state.surfaceStyle,
                 targetPaceSeconds = state.targetPaceSeconds,
-                variantIndex = state.variantIndex
+                variantIndex = state.variantIndex,
+                viaPoints = state.customWaypoints
             )
             _uiState.update { it.copy(activeRoute = route, isGeneratingRoute = false) }
         }

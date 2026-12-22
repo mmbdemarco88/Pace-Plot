@@ -61,6 +61,12 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
         vm.startNavigation(simulate = false)
     }
 
+    val myLocationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        vm.useMyLocation()
+    }
+
     val blePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
@@ -112,10 +118,26 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                     liveHrBpm = bleHrState.liveBpm,
                     onSearchQueryChange = vm::updateSearchQuery,
                     onSelectPlace = vm::selectGeocodedPlace,
+                    onUseMyLocation = {
+                        myLocationPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                            )
+                        )
+                    },
+                    onGoalModeChange = vm::setLoopGoalMode,
                     onDistanceChange = vm::updateTargetDistance,
                     onDistanceChangeFinished = vm::generateRoute,
+                    onDurationChange = vm::updateTargetDurationMinutes,
+                    onDurationChangeFinished = vm::generateRoute,
+                    onPaceChange = vm::updateTargetPace,
                     onSurfaceChange = vm::updateSurfaceStyle,
                     onCycleVariant = vm::cycleRouteVariant,
+                    onToggleEditRouteMode = vm::toggleEditRouteMode,
+                    onMapTapWaypoint = vm::addRouteWaypoint,
+                    onUndoWaypoint = vm::undoLastWaypoint,
+                    onClearWaypoints = vm::clearWaypoints,
                     onSaveRoute = vm::saveCurrentRoute,
                     onExportGpx = {
                         vm.createGpxShareIntent()?.let { intent ->
