@@ -14,6 +14,7 @@ import com.stridecircuit.paceplot.data.local.EmergencyContactEntity
 import com.stridecircuit.paceplot.data.local.RunActivityEntity
 import com.stridecircuit.paceplot.data.local.SavedRouteEntity
 import com.stridecircuit.paceplot.domain.BeaconState
+import com.stridecircuit.paceplot.domain.CompletedRunSummary
 import com.stridecircuit.paceplot.domain.GeocodedPlace
 import com.stridecircuit.paceplot.domain.GpsMathEngine
 import com.stridecircuit.paceplot.domain.LatLngPoint
@@ -21,12 +22,14 @@ import com.stridecircuit.paceplot.domain.LoopGoalMode
 import com.stridecircuit.paceplot.domain.PlannedRoute
 import com.stridecircuit.paceplot.domain.RaceEvent
 import com.stridecircuit.paceplot.domain.RunTelemetry
+import com.stridecircuit.paceplot.domain.RunnerBadgesEngine
 import com.stridecircuit.paceplot.domain.SafeRouteCalculator
 import com.stridecircuit.paceplot.domain.SubscriptionStatus
 import com.stridecircuit.paceplot.domain.SurfaceStyle
 import com.stridecircuit.paceplot.domain.TrainingGoal
 import com.stridecircuit.paceplot.domain.TrainingPlan
 import com.stridecircuit.paceplot.domain.TrainingPlanGenerator
+import com.stridecircuit.paceplot.domain.UnitSystem
 import com.stridecircuit.paceplot.domain.WeatherSnapshot
 import com.stridecircuit.paceplot.service.BleHeartRateManager
 import com.stridecircuit.paceplot.service.BleHeartRateState
@@ -36,6 +39,8 @@ import com.stridecircuit.paceplot.service.HealthConnectManager
 import com.stridecircuit.paceplot.service.NavigationService
 import com.stridecircuit.paceplot.service.SafeGuardMonitor
 import com.stridecircuit.paceplot.service.VoiceGuidanceEngine
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +56,7 @@ import kotlin.math.roundToInt
 data class PacePlotUiState(
     val origin: LatLngPoint = LatLngPoint(41.3857, -81.7058), // Parma / Cleveland metro default
     val locationName: String = "Parma Park Greenway",
+    val unitSystem: UnitSystem = UnitSystem.IMPERIAL,
     val loopGoalMode: LoopGoalMode = LoopGoalMode.DISTANCE,
     val targetDistanceMiles: Double = 3.1,
     val targetDurationMinutes: Int = 30,
@@ -75,13 +81,16 @@ data class PacePlotUiState(
     val healthConnectAvailability: HealthConnectAvailability = HealthConnectAvailability.UNAVAILABLE,
     val healthConnectAuthorized: Boolean = false,
     val isCloudSynced: Boolean = false,
+    val isSyncingCloud: Boolean = false,
     val isSigningIn: Boolean = false,
+    val completedRunSummary: CompletedRunSummary? = null,
     val statusBanner: String? = null
 )
 
 class PacePlotViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as PacePlotApplication
+    private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val repository = app.repository
     private val voiceEngine = VoiceGuidanceEngine(application)
     private val googleSignInManager = GoogleSignInManager()
@@ -90,6 +99,9 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     val healthConnectManager = HealthConnectManager(application)
 
     private var runStartInstant: Instant? = null
+    private var searchJob: Job? = null
+    private var routeJob: Job? = null
+    private var aiRefreshSeed: Int = 0
 
     val safeGuardMonitor: SafeGuardMonitor = SafeGuardMonitor(
         context = application,
@@ -117,7 +129,9 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         }
     )
 
-    private val _uiState = MutableStateFlow(PacePlotUiState())
+    private val _uiState = MutableStateFlow(
+        PacePlotUiState(unitSystem = loadStoredUnitSystem())
+    )
     val uiState: StateFlow<PacePlotUiState> = _uiState.asStateFlow()
 
     val authUser: StateFlow<AuthUser?> = googleSignInManager.currentUser
@@ -148,10 +162,33 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     val raceEvents: List<RaceEvent> = repository.getRunRaceUsaEvents()
 
     init {
+        NavigationService.activeUnitSystem = _uiState.value.unitSystem
         refreshEnvironmentStatus()
         generateRoute()
         refreshWeather()
-        observeTelemetryForBeaconSync()
+        observeTelemetryAndReroutes()
+        observeAuthForTwoWayCloudSync()
+    }
+
+    private fun loadStoredUnitSystem(): UnitSystem {
+        val raw = prefs.getString(KEY_UNIT_SYSTEM, UnitSystem.IMPERIAL.name)
+        return UnitSystem.entries.firstOrNull { it.name == raw } ?: UnitSystem.IMPERIAL
+    }
+
+    fun toggleUnitSystem() {
+        val next = if (_uiState.value.unitSystem == UnitSystem.IMPERIAL) {
+            UnitSystem.METRIC
+        } else {
+            UnitSystem.IMPERIAL
+        }
+        prefs.edit().putString(KEY_UNIT_SYSTEM, next.name).apply()
+        NavigationService.activeUnitSystem = next
+        _uiState.update {
+            it.copy(
+                unitSystem = next,
+                statusBanner = "Switched units to ${if (next == UnitSystem.METRIC) "Metric (km)" else "Imperial (mi)"}"
+            )
+        }
     }
 
     private fun refreshEnvironmentStatus() {
@@ -168,10 +205,49 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun observeTelemetryForBeaconSync() {
+    private fun observeAuthForTwoWayCloudSync() {
+        viewModelScope.launch {
+            var lastSyncedUid: String? = null
+            authUser.collect { user ->
+                if (user != null && user.uid != lastSyncedUid) {
+                    lastSyncedUid = user.uid
+                    _uiState.update { it.copy(isSyncingCloud = true, isCloudSynced = true) }
+                    val ok = repository.performFullCloudSync()
+                    _uiState.update {
+                        it.copy(
+                            isSyncingCloud = false,
+                            isCloudSynced = ok || repository.firebaseSync.isCloudConnected()
+                        )
+                    }
+                } else if (user == null) {
+                    lastSyncedUid = null
+                }
+            }
+        }
+    }
+
+    fun syncCloudNow() {
+        if (_uiState.value.isSyncingCloud) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingCloud = true) }
+            val ok = repository.performFullCloudSync()
+            _uiState.update {
+                it.copy(
+                    isSyncingCloud = false,
+                    isCloudSynced = ok,
+                    statusBanner = if (ok) "Cloud routes, contacts & runs synced" else "Sign in with Google to sync with cloud"
+                )
+            }
+        }
+    }
+
+    private fun observeTelemetryAndReroutes() {
         viewModelScope.launch {
             var lastSyncElapsed = -10L
             telemetry.collect { t ->
+                // Pause SafeGuard immobility timer whenever the runner explicitly pauses their run
+                safeGuardMonitor.setRunPaused(t.isPaused)
+
                 if (t.isNavigating && beaconState.value.isBeaconActive && (t.elapsedSeconds - lastSyncElapsed >= 10L)) {
                     lastSyncElapsed = t.elapsedSeconds
                     val route = _uiState.value.activeRoute
@@ -193,22 +269,38 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+
+        viewModelScope.launch {
+            NavigationService.reroutedRoute.collect { rerouted ->
+                if (rerouted != null && telemetry.value.isNavigating) {
+                    _uiState.update {
+                        it.copy(
+                            activeRoute = rerouted,
+                            statusBanner = "Auto-rerouted back onto your safe loop"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun updateSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
+        searchJob?.cancel()
         if (query.trim().length < 2) {
             _uiState.update { it.copy(searchResults = emptyList(), isSearching = false) }
             return
         }
-        viewModelScope.launch {
+        searchJob = viewModelScope.launch {
             _uiState.update { it.copy(isSearching = true) }
+            delay(300L) // Debounce Nominatim/Photon requests
             val results = repository.searchPlaces(query)
             _uiState.update { it.copy(searchResults = results, isSearching = false) }
         }
     }
 
     fun selectGeocodedPlace(place: GeocodedPlace) {
+        searchJob?.cancel()
         _uiState.update {
             it.copy(
                 origin = place.point,
@@ -332,21 +424,6 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun cycleRouteVariant() {
-        val options = _uiState.value.routeOptions
-        if (options.size > 1) {
-            selectRouteOption((_uiState.value.selectedRouteIndex + 1) % options.size)
-            return
-        }
-        _uiState.update {
-            it.copy(
-                variantIndex = (it.variantIndex + 1) % 3,
-                customWaypoints = emptyList()
-            )
-        }
-        generateRoute()
-    }
-
     fun toggleEditRouteMode() {
         val next = !_uiState.value.isEditRouteMode
         _uiState.update {
@@ -359,7 +436,6 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
 
     fun addRouteWaypoint(point: LatLngPoint) {
         val current = _uiState.value.customWaypoints
-        // If user tapped close to an existing pin (<= 45m), remove that pin cleanly
         val existingIndex = current.indexOfFirst {
             GpsMathEngine.haversineDistanceMeters(it, point) <= 45.0
         }
@@ -388,8 +464,6 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         generateRoute()
     }
 
-    private var aiRefreshSeed: Int = 0
-
     fun refreshAiRoutes() {
         aiRefreshSeed++
         _uiState.update {
@@ -409,7 +483,8 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         } else {
             state.targetDistanceMiles
         }
-        viewModelScope.launch {
+        routeJob?.cancel()
+        routeJob = viewModelScope.launch {
             _uiState.update { it.copy(isGeneratingRoute = true) }
             if (state.customWaypoints.isNotEmpty()) {
                 val customRoute = repository.generateLoop(
@@ -458,6 +533,8 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                 targetDistanceMiles = event.distanceMiles,
                 surfaceStyle = event.surfaceStyle,
                 variantIndex = 0,
+                customWaypoints = emptyList(),
+                isEditRouteMode = false,
                 statusBanner = "Loaded ${event.name} start line"
             )
         }
@@ -475,6 +552,7 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                 targetDistanceMiles = entity.distanceMiles,
                 surfaceStyle = planned.surfaceStyle,
                 activeRoute = planned,
+                customWaypoints = emptyList(),
                 statusBanner = "Loaded saved route: ${entity.title}"
             )
         }
@@ -484,7 +562,7 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         val route = _uiState.value.activeRoute ?: return
         viewModelScope.launch {
             repository.saveRoute(route)
-            _uiState.update { it.copy(statusBanner = "Saved \"${route.title}\" offline & queued sync") }
+            _uiState.update { it.copy(statusBanner = "Saved \"${route.title}\"") }
         }
     }
 
@@ -493,16 +571,26 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startNavigation(simulate: Boolean) {
-        val route = _uiState.value.activeRoute ?: return
+        val state = _uiState.value
+        val route = state.activeRoute ?: return
         runStartInstant = Instant.now()
-        NavigationService.start(app, route, simulate)
+        safeGuardMonitor.setRunPaused(false)
+        NavigationService.start(
+            context = app,
+            route = route,
+            simulate = simulate,
+            unitSystem = state.unitSystem,
+            paceSeconds = state.targetPaceSeconds
+        )
         if (beaconState.value.isBeaconActive) {
             safeGuardMonitor.setBeaconActive(true)
         }
     }
 
     fun pauseOrResumeNavigation() {
-        val action = if (telemetry.value.isPaused) NavigationService.ACTION_RESUME else NavigationService.ACTION_PAUSE
+        val willPause = !telemetry.value.isPaused
+        safeGuardMonitor.setRunPaused(willPause)
+        val action = if (willPause) NavigationService.ACTION_PAUSE else NavigationService.ACTION_RESUME
         NavigationService.sendAction(app, action)
     }
 
@@ -513,6 +601,7 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     fun stopAndSaveRun() {
         val current = telemetry.value
         val route = _uiState.value.activeRoute
+        safeGuardMonitor.setRunPaused(false)
         NavigationService.sendAction(app, NavigationService.ACTION_STOP)
 
         if (current.elapsedSeconds >= 5L || current.distanceMiles >= 0.05) {
@@ -522,7 +611,9 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
             val calories = max(12, current.caloriesBurned)
             val title = route?.title ?: "Pace Plot Safe Run"
             viewModelScope.launch {
-                repository.recordRunActivity(
+                val previousRuns = repository.getRunActivitiesSnapshot()
+                val contactCount = repository.getEmergencyContactsSnapshot().size
+                val savedEntity = repository.recordRunActivity(
                     routeTitle = title,
                     distanceMiles = current.distanceMiles,
                     durationSeconds = current.elapsedSeconds,
@@ -530,7 +621,12 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                     avgHeartRate = avgHr,
                     calories = calories
                 )
-                val hcSaved = healthConnectManager.writeRunningWorkout(
+                val newBadges = RunnerBadgesEngine.newlyUnlockedBadges(
+                    previousActivities = previousRuns,
+                    updatedActivities = listOf(savedEntity) + previousRuns,
+                    emergencyContactCount = contactCount
+                )
+                healthConnectManager.writeRunningWorkout(
                     title = title,
                     startTime = startTime,
                     endTime = endTime,
@@ -539,14 +635,43 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                 )
                 _uiState.update {
                     it.copy(
-                        statusBanner = if (hcSaved) {
-                            "Run saved to History & Health Connect!"
-                        } else {
-                            "Run saved to Pace Plot History!"
-                        }
+                        completedRunSummary = CompletedRunSummary(
+                            routeTitle = title,
+                            distanceMiles = current.distanceMiles,
+                            durationSeconds = current.elapsedSeconds,
+                            avgPaceSecondsPerMile = current.currentPaceSecondsPerMile,
+                            avgPaceFormatted = current.currentPaceFormatted,
+                            avgHeartRate = avgHr,
+                            calories = calories,
+                            newlyUnlockedBadges = newBadges,
+                            completedAtIso = savedEntity.completedAtIso
+                        )
                     )
                 }
             }
+        }
+    }
+
+    fun dismissCompletedRunSummary() {
+        _uiState.update { it.copy(completedRunSummary = null) }
+    }
+
+    fun createRunSummaryShareIntent(summary: CompletedRunSummary): Intent {
+        val unit = _uiState.value.unitSystem
+        val dist = unit.formatDistance(summary.distanceMiles)
+        val pace = unit.formatPaceFromSecondsPerMile(summary.avgPaceSecondsPerMile) + unit.paceUnit
+        val duration = GpsMathEngine.formatElapsedTime(summary.durationSeconds)
+        val badgeLine = if (summary.newlyUnlockedBadges.isNotEmpty()) {
+            "\nUnlocked: " + summary.newlyUnlockedBadges.joinToString(", ") { it.title }
+        } else {
+            ""
+        }
+        val text = "Just finished ${summary.routeTitle} on Pace Plot!\n" +
+            "$dist • $duration • $pace • ${summary.calories} kcal$badgeLine\n" +
+            "https://stridecircuit.com"
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
         }
     }
 
@@ -626,12 +751,15 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _uiState.update { it.copy(isSigningIn = true) }
             when (val res = googleSignInManager.signInWithGoogle(activityContext)) {
-                is SignInResult.Success -> _uiState.update {
-                    it.copy(
-                        isSigningIn = false,
-                        isCloudSynced = true,
-                        statusBanner = "Signed in as ${res.user.displayName}"
-                    )
+                is SignInResult.Success -> {
+                    repository.performFullCloudSync()
+                    _uiState.update {
+                        it.copy(
+                            isSigningIn = false,
+                            isCloudSynced = true,
+                            statusBanner = "Signed in as ${res.user.displayName} & synced cloud data"
+                        )
+                    }
                 }
                 SignInResult.Cancelled -> _uiState.update {
                     it.copy(isSigningIn = false)
@@ -663,10 +791,17 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        searchJob?.cancel()
+        routeJob?.cancel()
         googleSignInManager.shutdown()
         safeGuardMonitor.shutdown()
         bleHeartRateManager.disconnect()
         voiceEngine.shutdown()
         super.onCleared()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "paceplot_android_prefs"
+        private const val KEY_UNIT_SYSTEM = "unit_system"
     }
 }

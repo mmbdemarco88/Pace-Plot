@@ -126,6 +126,7 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                             )
                         )
                     },
+                    onToggleUnitSystem = vm::toggleUnitSystem,
                     onGoalModeChange = vm::setLoopGoalMode,
                     onDistanceChange = vm::updateTargetDistance,
                     onDistanceChangeFinished = vm::generateRoute,
@@ -161,7 +162,12 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                     },
                     onPauseResume = vm::pauseOrResumeNavigation,
                     onToggleMute = vm::toggleVoiceMute,
-                    onStopRun = vm::stopAndSaveRun
+                    onStopRun = vm::stopAndSaveRun,
+                    onDismissRunSummary = vm::dismissCompletedRunSummary,
+                    onShareRunSummary = { summary ->
+                        val intent = vm.createRunSummaryShareIntent(summary)
+                        context.startActivity(Intent.createChooser(intent, "Share Run Summary"))
+                    }
                 )
 
                 1 -> SafeGuardScreen(
@@ -189,6 +195,7 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                     state = uiState,
                     bleHrState = bleHrState,
                     activities = activities,
+                    emergencyContactCount = contacts.size,
                     completions = completions,
                     onScanBleHr = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -214,11 +221,14 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                 3 -> RacesSavedScreen(
                     raceEvents = vm.raceEvents,
                     savedRoutes = savedRoutes,
+                    unitSystem = uiState.unitSystem,
                     subscriptionStatus = uiState.subscriptionStatus,
                     authUser = authUser,
                     isSigningIn = uiState.isSigningIn,
+                    isSyncingCloud = uiState.isSyncingCloud,
                     onSignInWithGoogle = { vm.signInWithGoogle(context) },
                     onSignOut = { vm.signOut(context) },
+                    onSyncCloudNow = vm::syncCloudNow,
                     onPlanFromRace = { event ->
                         vm.planFromRaceEvent(event)
                         selectedTab = 0

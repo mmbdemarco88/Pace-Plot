@@ -172,6 +172,56 @@ class PacePlotRepository(
     suspend fun getEmergencyContactsSnapshot(): List<EmergencyContactEntity> =
         db.emergencyContactDao().getAllSnapshot()
 
+    suspend fun generateOffRouteRejoin(
+        runnerPoint: LatLngPoint,
+        activeRoute: PlannedRoute,
+        targetPaceSeconds: Int
+    ): PlannedRoute? {
+        return routingClient.generateOffRouteRejoin(runnerPoint, activeRoute, targetPaceSeconds)
+    }
+
+    suspend fun getRunActivitiesSnapshot(): List<RunActivityEntity> =
+        db.runActivityDao().getAllSnapshot()
+
+    /**
+     * Flushes any local Room rows created while signed-out/offline (`syncedToCloud == false`),
+     * then pulls remote Firestore routes, emergency contacts, and run history into Room.
+     */
+    suspend fun performFullCloudSync(): Boolean {
+        if (!firebaseSync.isCloudConnected()) return false
+
+        // 1. Push unsynced local rows
+        for (route in db.savedRouteDao().getUnsynced()) {
+            val path = deserializePath(route.pathJson)
+            if (firebaseSync.syncSavedRoute(route, path)) {
+                db.savedRouteDao().upsert(route.copy(syncedToCloud = true))
+            }
+        }
+        for (contact in db.emergencyContactDao().getUnsynced()) {
+            if (firebaseSync.syncEmergencyContact(contact)) {
+                db.emergencyContactDao().upsert(contact.copy(syncedToCloud = true))
+            }
+        }
+        for (run in db.runActivityDao().getUnsynced()) {
+            if (firebaseSync.syncRunActivity(run)) {
+                db.runActivityDao().upsert(run.copy(syncedToCloud = true))
+            }
+        }
+
+        // 2. Pull remote cloud documents into local Room cache
+        val pulled = firebaseSync.pullUserCloudData() ?: return false
+        if (pulled.savedRoutes.isNotEmpty()) {
+            db.savedRouteDao().upsertAll(pulled.savedRoutes)
+        }
+        if (pulled.emergencyContacts.isNotEmpty()) {
+            db.emergencyContactDao().upsertAll(pulled.emergencyContacts)
+        }
+        if (pulled.runActivities.isNotEmpty()) {
+            db.runActivityDao().upsertAll(pulled.runActivities)
+        }
+        return true
+    }
+
     suspend fun recordRunActivity(
         routeTitle: String,
         distanceMiles: Double,
@@ -179,7 +229,7 @@ class PacePlotRepository(
         avgPace: String,
         avgHeartRate: Int,
         calories: Int
-    ) {
+    ): RunActivityEntity {
         val entity = RunActivityEntity(
             id = "run_${UUID.randomUUID().toString().replace("-", "").take(12)}",
             routeTitle = routeTitle,
@@ -192,9 +242,11 @@ class PacePlotRepository(
         )
         db.runActivityDao().upsert(entity)
         val synced = firebaseSync.syncRunActivity(entity)
+        val finalEntity = if (synced) entity.copy(syncedToCloud = true) else entity
         if (synced) {
-            db.runActivityDao().upsert(entity.copy(syncedToCloud = true))
+            db.runActivityDao().upsert(finalEntity)
         }
+        return finalEntity
     }
 
     suspend fun toggleTrainingWorkout(workoutKey: String, completed: Boolean) {

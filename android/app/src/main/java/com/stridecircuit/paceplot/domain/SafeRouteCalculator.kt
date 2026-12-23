@@ -128,12 +128,14 @@ object SafeRouteCalculator {
         origin: LatLngPoint,
         targetDistanceMiles: Double,
         variantIndex: Int = 0,
-        rotationSeed: Int = 0
+        rotationSeed: Int = 0,
+        radiusScaleFactor: Double = 1.0
     ): List<LatLngPoint> {
         val clampedMiles = targetDistanceMiles.coerceIn(0.5, 26.2)
         // OSRM street paths are typically ~1.35x longer than straight-line polygon perimeter.
         val perimeterMeters = (clampedMiles * GpsMathEngine.METERS_PER_MILE) / 1.35
-        val radiusMeters = max(140.0, perimeterMeters / (2.0 * PI))
+        val baseRadiusMeters = max(120.0, perimeterMeters / (2.0 * PI))
+        val radiusMeters = (baseRadiusMeters * radiusScaleFactor.coerceIn(0.35, 2.5)).coerceAtLeast(90.0)
 
         val seedOffsetDeg = (rotationSeed * 43.0) % 360.0
         val baseAngleDeg = (when (variantIndex % 3) {

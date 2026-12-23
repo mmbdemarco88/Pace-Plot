@@ -11,8 +11,14 @@ interface SavedRouteDao {
     @Query("SELECT * FROM saved_routes ORDER BY createdAtIso DESC")
     fun observeAll(): Flow<List<SavedRouteEntity>>
 
+    @Query("SELECT * FROM saved_routes WHERE syncedToCloud = 0")
+    suspend fun getUnsynced(): List<SavedRouteEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(route: SavedRouteEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(routes: List<SavedRouteEntity>)
 
     @Query("DELETE FROM saved_routes WHERE id = :id")
     suspend fun deleteById(id: String)
@@ -26,8 +32,14 @@ interface EmergencyContactDao {
     @Query("SELECT * FROM emergency_contacts")
     suspend fun getAllSnapshot(): List<EmergencyContactEntity>
 
+    @Query("SELECT * FROM emergency_contacts WHERE syncedToCloud = 0")
+    suspend fun getUnsynced(): List<EmergencyContactEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(contact: EmergencyContactEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(contacts: List<EmergencyContactEntity>)
 
     @Query("DELETE FROM emergency_contacts WHERE id = :id")
     suspend fun deleteById(id: String)
@@ -38,8 +50,17 @@ interface RunActivityDao {
     @Query("SELECT * FROM run_activities ORDER BY completedAtIso DESC")
     fun observeAll(): Flow<List<RunActivityEntity>>
 
+    @Query("SELECT * FROM run_activities ORDER BY completedAtIso DESC")
+    suspend fun getAllSnapshot(): List<RunActivityEntity>
+
+    @Query("SELECT * FROM run_activities WHERE syncedToCloud = 0")
+    suspend fun getUnsynced(): List<RunActivityEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(activity: RunActivityEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(activities: List<RunActivityEntity>)
 }
 
 @Dao

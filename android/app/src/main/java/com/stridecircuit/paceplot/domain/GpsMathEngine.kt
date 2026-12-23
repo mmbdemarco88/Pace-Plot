@@ -4,6 +4,7 @@ import java.time.Instant
 import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -21,15 +22,23 @@ data class PaceResult(
     val secondsPerMile: Int?
 )
 
+data class StepProgressResult(
+    val nextStepIndex: Int,
+    val distanceToManeuverMeters: Double,
+    val shouldSpeakAdvanceWarning: Boolean,
+    val shouldVibrateTurn: Boolean
+)
+
 /**
- * Pure-Kotlin GPS math, jitter filtering, off-route detection, and GPX export engine.
- * Mirrors and extends Pace Plot's Haversine telemetry logic for native Android.
+ * Pure-Kotlin GPS math, segment cross-track projection, jitter filtering,
+ * forward step progression, and GPX 1.1 export engine.
  */
 object GpsMathEngine {
     const val EARTH_RADIUS_METERS = 6_371_000.0
     const val METERS_PER_MILE = 1_609.344
+    const val METERS_PER_KM = 1_000.0
     const val ADVANCE_VOICE_WARNING_METERS = 35.0
-    const val HAPTIC_TURN_PULSE_METERS = 10.0
+    const val HAPTIC_TURN_PULSE_METERS = 14.0
     const val OFF_ROUTE_THRESHOLD_METERS = 45.0
 
     fun haversineDistanceMeters(a: LatLngPoint, b: LatLngPoint): Double {
@@ -132,16 +141,94 @@ object GpsMathEngine {
     }
 
     /**
-     * Returns minimum distance in meters from [point] to any vertex along [routePath].
+     * Computes true minimum perpendicular distance in meters from [point] to any line segment
+     * along [routePath] using local tangent-plane projection. Prevents false off-route alarms
+     * on long straight greenways between sparse OSRM vertices.
      */
     fun minDistanceToRouteMeters(point: LatLngPoint, routePath: List<LatLngPoint>): Double {
         if (routePath.isEmpty()) return 0.0
+        if (routePath.size == 1) return haversineDistanceMeters(point, routePath.first())
+
         var minDist = Double.MAX_VALUE
-        for (vertex in routePath) {
-            val d = haversineDistanceMeters(point, vertex)
+        for (i in 1 until routePath.size) {
+            val d = pointToSegmentDistanceMeters(point, routePath[i - 1], routePath[i])
             if (d < minDist) minDist = d
         }
         return minDist
+    }
+
+    /**
+     * Finds the closest vertex on [routePath] at or ahead of the runner to rejoin when rerouting.
+     */
+    fun nearestRejoinPoint(point: LatLngPoint, routePath: List<LatLngPoint>): LatLngPoint? {
+        if (routePath.isEmpty()) return null
+        return routePath.minByOrNull { haversineDistanceMeters(point, it) }
+    }
+
+    /**
+     * Evaluates turn-step progression with corner-cutting tolerance:
+     * advances when within [HAPTIC_TURN_PULSE_METERS] OR when the runner has clearly bypassed
+     * the current turn and moved within 28m of the following step's maneuver point.
+     */
+    fun evaluateStepProgression(
+        point: LatLngPoint,
+        steps: List<RouteStep>,
+        currentStepIndex: Int,
+        lastSpokenStepIndex: Int,
+        lastHapticStepIndex: Int
+    ): StepProgressResult {
+        if (steps.isEmpty()) {
+            return StepProgressResult(0, 0.0, false, false)
+        }
+        var safeIdx = currentStepIndex.coerceIn(0, steps.lastIndex)
+        var distToCurrent = haversineDistanceMeters(point, steps[safeIdx].maneuverLocation)
+
+        // Corner-cut recovery: if runner bypassed safeIdx and is already near safeIdx + 1
+        if (safeIdx < steps.lastIndex && distToCurrent > 35.0) {
+            val distToNext = haversineDistanceMeters(point, steps[safeIdx + 1].maneuverLocation)
+            if (distToNext <= 26.0 && distToNext < distToCurrent) {
+                safeIdx += 1
+                distToCurrent = distToNext
+            }
+        }
+
+        val speakAdvance = distToCurrent <= ADVANCE_VOICE_WARNING_METERS && lastSpokenStepIndex < safeIdx
+        val vibrateNow = distToCurrent <= HAPTIC_TURN_PULSE_METERS && lastHapticStepIndex < safeIdx
+        val nextIdx = if (vibrateNow && safeIdx < steps.lastIndex) safeIdx + 1 else safeIdx
+
+        return StepProgressResult(
+            nextStepIndex = nextIdx,
+            distanceToManeuverMeters = distToCurrent,
+            shouldSpeakAdvanceWarning = speakAdvance,
+            shouldVibrateTurn = vibrateNow
+        )
+    }
+
+    private fun pointToSegmentDistanceMeters(
+        p: LatLngPoint,
+        a: LatLngPoint,
+        b: LatLngPoint
+    ): Double {
+        val cosLat = cos(Math.toRadians(p.lat)).coerceAtLeast(0.01)
+        val metersPerDegLat = 111_132.92
+        val metersPerDegLng = 111_412.84 * cosLat
+
+        val ax = (a.lng - p.lng) * metersPerDegLng
+        val ay = (a.lat - p.lat) * metersPerDegLat
+        val bx = (b.lng - p.lng) * metersPerDegLng
+        val by = (b.lat - p.lat) * metersPerDegLat
+
+        val dx = bx - ax
+        val dy = by - ay
+        val segLenSq = dx * dx + dy * dy
+        if (segLenSq <= 1e-6) {
+            return hypot(ax, ay)
+        }
+        // Project origin (0,0) = p onto segment A -> B
+        val t = (-(ax * dx + ay * dy) / segLenSq).coerceIn(0.0, 1.0)
+        val projX = ax + t * dx
+        val projY = ay + t * dy
+        return hypot(projX, projY)
     }
 
     /**

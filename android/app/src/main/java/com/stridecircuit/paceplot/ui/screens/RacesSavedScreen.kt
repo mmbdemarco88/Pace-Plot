@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -46,20 +47,23 @@ import com.stridecircuit.paceplot.auth.AuthUser
 import com.stridecircuit.paceplot.data.local.SavedRouteEntity
 import com.stridecircuit.paceplot.domain.RaceEvent
 import com.stridecircuit.paceplot.domain.SubscriptionStatus
+import com.stridecircuit.paceplot.domain.UnitSystem
 import com.stridecircuit.paceplot.ui.theme.CrimsonSos
 import com.stridecircuit.paceplot.ui.theme.EmeraldSafe
 import com.stridecircuit.paceplot.ui.theme.Terracotta
-import java.util.Locale
 
 @Composable
 fun RacesSavedScreen(
     raceEvents: List<RaceEvent>,
     savedRoutes: List<SavedRouteEntity>,
+    unitSystem: UnitSystem,
     subscriptionStatus: SubscriptionStatus,
     authUser: AuthUser?,
     isSigningIn: Boolean,
+    isSyncingCloud: Boolean,
     onSignInWithGoogle: () -> Unit,
     onSignOut: () -> Unit,
+    onSyncCloudNow: () -> Unit,
     onPlanFromRace: (RaceEvent) -> Unit,
     onLoadSavedRoute: (SavedRouteEntity) -> Unit,
     onDeleteSavedRoute: (String) -> Unit
@@ -71,7 +75,7 @@ fun RacesSavedScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Runner Account, Google Sign-In & Cloud Sync Card
+        // Runner Account, Google Sign-In & Two-Way Cloud Sync Card
         Card(
             shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -151,19 +155,34 @@ fun RacesSavedScreen(
                             color = EmeraldSafe.copy(alpha = 0.16f)
                         ) {
                             Text(
-                                text = "Firebase Cloud Sync Active • ${subscriptionStatus.displayLabel}",
+                                text = if (isSyncingCloud) "Syncing Cloud..." else "2-Way Cloud Sync • ${subscriptionStatus.displayLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = EmeraldSafe,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
-                        OutlinedButton(onClick = onSignOut) {
-                            Text("Sign Out")
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = onSyncCloudNow,
+                                enabled = !isSyncingCloud
+                            ) {
+                                if (isSyncingCloud) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                } else {
+                                    Icon(Icons.Default.Sync, contentDescription = "Sync Cloud", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            OutlinedButton(onClick = onSignOut) {
+                                Text("Sign Out")
+                            }
                         }
                     }
                 } else {
                     Text(
-                        text = "Sign in with Google to sync saved routes, SafeGuard emergency contacts, and run history with stridecircuit.com.",
+                        text = "Sign in with Google for two-way sync of saved routes, SafeGuard emergency contacts, and run history with stridecircuit.com.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -197,7 +216,7 @@ fun RacesSavedScreen(
         Text("Saved Safe Loops (${savedRoutes.size})", style = MaterialTheme.typography.titleLarge)
         if (savedRoutes.isEmpty()) {
             Text(
-                "Tap Save on any generated loop in the Planner tab to store it offline for instant access.",
+                "Tap the bookmark button on any loop in the Planner tab to store it offline and sync across devices.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -217,13 +236,7 @@ fun RacesSavedScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(route.title, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                String.format(
-                                    Locale.US,
-                                    "%.2f mi • Safety %s • %s",
-                                    route.distanceMiles,
-                                    route.safetyScore,
-                                    route.locationName
-                                ),
+                                "${unitSystem.formatDistance(route.distanceMiles)} • Safety ${route.safetyScore} • ${route.locationName}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

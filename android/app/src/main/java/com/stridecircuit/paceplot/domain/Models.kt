@@ -1,5 +1,8 @@
 package com.stridecircuit.paceplot.domain
 
+import java.util.Locale
+import kotlin.math.roundToInt
+
 enum class SurfaceStyle(val label: String, val osmHint: String) {
     GREENWAYS("Greenways", "footway/path"),
     QUIET_ROADS("Quiet Roads", "residential"),
@@ -9,6 +12,50 @@ enum class SurfaceStyle(val label: String, val osmHint: String) {
 enum class LoopGoalMode(val label: String) {
     DISTANCE("By Distance"),
     TIME("By Time")
+}
+
+enum class UnitSystem(
+    val label: String,
+    val distanceUnit: String,
+    val paceUnit: String,
+    val splitSingular: String
+) {
+    IMPERIAL("mi", "mi", "/mi", "Mile"),
+    METRIC("km", "km", "/km", "Kilometer");
+
+    fun toDisplayDistance(miles: Double): Double =
+        if (this == METRIC) miles * 1.609344 else miles
+
+    fun fromDisplayDistance(value: Double): Double =
+        if (this == METRIC) value / 1.609344 else value
+
+    fun formatDistance(miles: Double, decimals: Int = 2): String {
+        val converted = toDisplayDistance(miles)
+        return String.format(Locale.US, "%.${decimals}f %s", converted, distanceUnit)
+    }
+
+    fun formatDistanceValueOnly(miles: Double, decimals: Int = 2): String {
+        val converted = toDisplayDistance(miles)
+        return String.format(Locale.US, "%.${decimals}f", converted)
+    }
+
+    fun formatPaceFromSecondsPerMile(secondsPerMile: Int?): String {
+        if (secondsPerMile == null || secondsPerMile <= 0) return "--'--\""
+        val displaySeconds = if (this == METRIC) {
+            (secondsPerMile / 1.609344).roundToInt()
+        } else {
+            secondsPerMile
+        }
+        val mins = displaySeconds / 60
+        val secs = displaySeconds % 60
+        return String.format(Locale.US, "%d'%02d\"", mins, secs)
+    }
+
+    fun formatElevation(feet: Int): String =
+        if (this == METRIC) "+${(feet * 0.3048).roundToInt()} m" else "+$feet ft"
+
+    fun formatTemperature(tempF: Int): String =
+        if (this == METRIC) "${(((tempF - 32) * 5.0) / 9.0).roundToInt()}°C" else "$tempF°F"
 }
 
 data class LatLngPoint(
@@ -75,8 +122,31 @@ data class RunTelemetry(
     val nextInstruction: String = "Ready to run",
     val distanceToNextTurnMeters: Double = 0.0,
     val isOffRoute: Boolean = false,
+    val isRerouting: Boolean = false,
+    val lastAnnouncedSplit: Int = 0,
     val isVoiceMuted: Boolean = false,
     val caloriesBurned: Int = 0
+)
+
+data class RunnerBadge(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val category: String,
+    val requirement: String,
+    val unlocked: Boolean
+)
+
+data class CompletedRunSummary(
+    val routeTitle: String,
+    val distanceMiles: Double,
+    val durationSeconds: Long,
+    val avgPaceSecondsPerMile: Int?,
+    val avgPaceFormatted: String,
+    val avgHeartRate: Int,
+    val calories: Int,
+    val newlyUnlockedBadges: List<RunnerBadge>,
+    val completedAtIso: String
 )
 
 data class HeartRateZone(

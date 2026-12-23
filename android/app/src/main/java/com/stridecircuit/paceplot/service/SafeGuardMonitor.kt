@@ -53,6 +53,18 @@ class SafeGuardMonitor(
     private var monitorJob: Job? = null
     private var countdownJob: Job? = null
     private var lastMotionTimestampMs: Long = System.currentTimeMillis()
+    @Volatile
+    private var isRunPaused: Boolean = false
+
+    fun setRunPaused(paused: Boolean) {
+        isRunPaused = paused
+        if (paused) {
+            lastMotionTimestampMs = System.currentTimeMillis()
+            _state.update { it.copy(stationarySeconds = 0) }
+        } else {
+            lastMotionTimestampMs = System.currentTimeMillis()
+        }
+    }
 
     private val _state = MutableStateFlow(
         BeaconState(
@@ -204,6 +216,13 @@ class SafeGuardMonitor(
         monitorJob = scope.launch {
             while (isActive) {
                 delay(1000L)
+                if (isRunPaused) {
+                    lastMotionTimestampMs = System.currentTimeMillis()
+                    if (_state.value.stationarySeconds != 0) {
+                        _state.update { it.copy(stationarySeconds = 0) }
+                    }
+                    continue
+                }
                 val stationarySec = ((System.currentTimeMillis() - lastMotionTimestampMs) / 1000L).toInt()
                 _state.update { it.copy(stationarySeconds = stationarySec) }
                 if (stationarySec >= IMMOBILITY_THRESHOLD_SECONDS && !_state.value.isSosCountdownActive && !_state.value.sosDispatched) {

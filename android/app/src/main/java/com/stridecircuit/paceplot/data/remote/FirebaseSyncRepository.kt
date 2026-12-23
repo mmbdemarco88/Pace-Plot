@@ -5,20 +5,25 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.stridecircuit.paceplot.BuildConfig
+import com.stridecircuit.paceplot.data.PacePlotRepository
 import com.stridecircuit.paceplot.data.local.EmergencyContactEntity
 import com.stridecircuit.paceplot.data.local.RunActivityEntity
 import com.stridecircuit.paceplot.data.local.SavedRouteEntity
 import com.stridecircuit.paceplot.domain.BeaconState
 import com.stridecircuit.paceplot.domain.LatLngPoint
+import com.stridecircuit.paceplot.domain.SurfaceStyle
 import kotlinx.coroutines.tasks.await
 import java.time.Instant
 
+data class CloudPullBundle(
+    val savedRoutes: List<SavedRouteEntity>,
+    val emergencyContacts: List<EmergencyContactEntity>,
+    val runActivities: List<RunActivityEntity>
+)
+
 /**
- * Firebase Auth + Firestore cloud sync repository matching Pace Plot's exact
+ * Two-way Firebase Auth + Firestore cloud sync repository matching Pace Plot's exact
  * `firestore.rules` schema and named Firestore database (`ai-studio-paceplot-...`).
- *
- * Gracefully degrades to offline-only Room persistence when `google-services.json`
- * is not yet present or the runner hasn't signed in.
  */
 class FirebaseSyncRepository {
 
@@ -45,6 +50,91 @@ class FirebaseSyncRepository {
         FirebaseAuth.getInstance().currentUser?.email
     } catch (_: Exception) {
         null
+    }
+
+    /**
+     * Pulls the signed-in runner's Saved Routes, Emergency Contacts, and Run Activities
+     * from Firestore so web (`stridecircuit.com`) and Android stay in two-way sync.
+     */
+    suspend fun pullUserCloudData(): CloudPullBundle? {
+        val db = firestoreOrNull() ?: return null
+        val uid = currentUserIdOrNull() ?: return null
+
+        val routes = try {
+            val snap = db.collection("savedRoutes").whereEqualTo("userId", uid).get().await()
+            snap.documents.mapNotNull { doc ->
+                val title = doc.getString("title") ?: return@mapNotNull null
+                val distance = doc.getDouble("distance") ?: return@mapNotNull null
+                val rawCoords = doc.get("pathCoordinates") as? List<*>
+                val path = rawCoords?.mapNotNull { item ->
+                    val m = item as? Map<*, *> ?: return@mapNotNull null
+                    val lat = (m["lat"] as? Number)?.toDouble() ?: return@mapNotNull null
+                    val lng = (m["lng"] as? Number)?.toDouble() ?: return@mapNotNull null
+                    LatLngPoint(lat, lng)
+                }.orEmpty()
+                val elevStr = doc.getString("elevation").orEmpty()
+                val elevFeet = elevStr.filter { it.isDigit() }.toIntOrNull() ?: (distance * 38).toInt()
+                SavedRouteEntity(
+                    id = doc.id,
+                    title = title,
+                    locationName = doc.getString("locationName") ?: "Saved Loop",
+                    distanceMiles = distance,
+                    safetyScore = doc.getString("safetyScore") ?: "A (91)",
+                    elevationGainFeet = elevFeet,
+                    surfaceStyleName = SurfaceStyle.GREENWAYS.name,
+                    pathJson = PacePlotRepository.serializePath(path),
+                    createdAtIso = doc.getString("createdAt") ?: Instant.now().toString(),
+                    syncedToCloud = true
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val contacts = try {
+            val snap = db.collection("emergencyContacts").whereEqualTo("userId", uid).get().await()
+            snap.documents.mapNotNull { doc ->
+                val name = doc.getString("name") ?: return@mapNotNull null
+                val phone = doc.getString("phone") ?: return@mapNotNull null
+                EmergencyContactEntity(
+                    id = doc.id,
+                    name = name,
+                    phone = phone,
+                    role = doc.getString("role") ?: "Family",
+                    createdAtIso = doc.getString("createdAt") ?: Instant.now().toString(),
+                    syncedToCloud = true
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val runs = try {
+            val snap = db.collection("runActivities").whereEqualTo("userId", uid).get().await()
+            snap.documents.mapNotNull { doc ->
+                val distance = doc.getDouble("distance") ?: return@mapNotNull null
+                val duration = doc.getLong("durationSeconds") ?: return@mapNotNull null
+                RunActivityEntity(
+                    id = doc.id,
+                    routeTitle = doc.getString("routeTitle") ?: "Pace Plot Run",
+                    distanceMiles = distance,
+                    durationSeconds = duration,
+                    avgPace = doc.getString("avgPace") ?: "--'--\"",
+                    avgHeartRate = (doc.getLong("avgHeartRate") ?: 146L).toInt(),
+                    calories = (doc.getLong("calories") ?: (distance * 105).toLong()).toInt(),
+                    completedAtIso = doc.getString("completedAt") ?: Instant.now().toString(),
+                    syncedToCloud = true
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        return CloudPullBundle(
+            savedRoutes = routes,
+            emergencyContacts = contacts,
+            runActivities = runs
+        )
     }
 
     suspend fun syncSavedRoute(entity: SavedRouteEntity, path: List<LatLngPoint>): Boolean {

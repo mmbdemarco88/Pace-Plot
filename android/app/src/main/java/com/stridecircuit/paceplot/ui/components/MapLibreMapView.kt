@@ -39,6 +39,9 @@ private const val ROUTE_SOURCE_ID = "paceplot-route-source"
 private const val ROUTE_GLOW_LAYER_ID = "paceplot-route-glow"
 private const val ROUTE_CASING_LAYER_ID = "paceplot-route-casing"
 private const val ROUTE_CORE_LAYER_ID = "paceplot-route-core"
+private const val BREADCRUMB_SOURCE_ID = "paceplot-breadcrumb-source"
+private const val BREADCRUMB_CASING_LAYER_ID = "paceplot-breadcrumb-casing"
+private const val BREADCRUMB_CORE_LAYER_ID = "paceplot-breadcrumb-core"
 private const val WAYPOINTS_SOURCE_ID = "paceplot-waypoints-source"
 private const val WAYPOINTS_HALO_LAYER_ID = "paceplot-waypoints-halo"
 private const val WAYPOINTS_CIRCLE_LAYER_ID = "paceplot-waypoints-circle"
@@ -49,14 +52,15 @@ private const val RUNNER_LAYER_ID = "paceplot-runner-circle"
 
 /**
  * Interactive MapLibre Native vector map rendering OpenStreetMap tiles ($0/mo, zero API key),
- * alternate AI loop previews, crisp white-cased Terracotta active route, numbered Amber
- * editable waypoint pins, and the Start/Live Runner marker.
+ * alternate AI loop previews, crisp white-cased Terracotta active route, live Emerald GPS
+ * completed breadcrumb trail, numbered Amber editable waypoint pins, and Start/Live Runner puck.
  */
 @Composable
 fun MapLibreMapView(
     center: LatLngPoint,
     routePath: List<LatLngPoint>,
     alternatePaths: List<List<LatLngPoint>> = emptyList(),
+    breadcrumbPath: List<LatLngPoint> = emptyList(),
     runnerPoint: LatLngPoint?,
     customWaypoints: List<LatLngPoint> = emptyList(),
     isEditRouteMode: Boolean = false,
@@ -90,13 +94,24 @@ fun MapLibreMapView(
         }
     }
 
-    LaunchedEffect(mapLibreMap, styleReady, routePath, alternatePaths, runnerPoint, center, customWaypoints, isEditRouteMode) {
+    LaunchedEffect(
+        mapLibreMap,
+        styleReady,
+        routePath,
+        alternatePaths,
+        breadcrumbPath,
+        runnerPoint,
+        center,
+        customWaypoints,
+        isEditRouteMode
+    ) {
         val map = mapLibreMap ?: return@LaunchedEffect
         val style = map.style ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
 
         updatePreviewRoutesOverlay(style, if (isEditRouteMode) emptyList() else alternatePaths)
-        updateRouteOverlay(style, routePath)
+        updateLineSource(style, ROUTE_SOURCE_ID, routePath)
+        updateLineSource(style, BREADCRUMB_SOURCE_ID, breadcrumbPath)
         updateWaypointsOverlay(style, customWaypoints)
         updateRunnerPuck(style, runnerPoint ?: routePath.firstOrNull() ?: center)
 
@@ -199,7 +214,33 @@ private fun initOverlayLayers(style: Style) {
         )
     }
 
-    // 3. Numbered custom Reshape waypoints (glow halo + solid amber circle + white number)
+    // 3. Live GPS completed breadcrumb trail (emerald over planned route)
+    if (style.getSource(BREADCRUMB_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(BREADCRUMB_SOURCE_ID))
+    }
+    if (style.getLayer(BREADCRUMB_CASING_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(BREADCRUMB_CASING_LAYER_ID, BREADCRUMB_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor("#FFFFFF"),
+                PropertyFactory.lineOpacity(0.95f),
+                PropertyFactory.lineWidth(8.0f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+        )
+    }
+    if (style.getLayer(BREADCRUMB_CORE_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(BREADCRUMB_CORE_LAYER_ID, BREADCRUMB_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor("#10B981"),
+                PropertyFactory.lineWidth(5.2f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+        )
+    }
+
+    // 4. Numbered custom Reshape waypoints (glow halo + solid amber circle + white number)
     if (style.getSource(WAYPOINTS_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(WAYPOINTS_SOURCE_ID))
     }
@@ -234,7 +275,7 @@ private fun initOverlayLayers(style: Style) {
         )
     }
 
-    // 4. Start / Live Runner GPS Puck (soft emerald pulse halo + solid emerald pin)
+    // 5. Start / Live Runner GPS Puck (soft emerald pulse halo + solid emerald pin)
     if (style.getSource(RUNNER_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(RUNNER_SOURCE_ID))
     }
@@ -269,13 +310,13 @@ private fun updatePreviewRoutesOverlay(style: Style, alternatePaths: List<List<L
     source.setGeoJson(FeatureCollection.fromFeatures(features))
 }
 
-private fun updateRouteOverlay(style: Style, routePath: List<LatLngPoint>) {
-    val source = style.getSourceAs<GeoJsonSource>(ROUTE_SOURCE_ID) ?: return
-    if (routePath.size < 2) {
+private fun updateLineSource(style: Style, sourceId: String, path: List<LatLngPoint>) {
+    val source = style.getSourceAs<GeoJsonSource>(sourceId) ?: return
+    if (path.size < 2) {
         source.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(emptyList())))
         return
     }
-    val points = routePath.map { Point.fromLngLat(it.lng, it.lat) }
+    val points = path.map { Point.fromLngLat(it.lng, it.lat) }
     source.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(points)))
 }
 

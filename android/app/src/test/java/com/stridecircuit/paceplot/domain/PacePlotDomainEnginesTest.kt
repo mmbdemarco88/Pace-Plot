@@ -1,10 +1,12 @@
 package com.stridecircuit.paceplot.domain
 
+import com.stridecircuit.paceplot.data.local.RunActivityEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.ZoneOffset
 
 class PacePlotDomainEnginesTest {
 
@@ -17,36 +19,100 @@ class PacePlotDomainEnginesTest {
     }
 
     @Test
+    fun minDistanceToRouteMetersUsesSegmentProjectionNotVerticesOnly() {
+        // 222m straight north-south trail segment with no intermediate vertices
+        val path = listOf(
+            LatLngPoint(41.000, -81.700),
+            LatLngPoint(41.002, -81.700)
+        )
+        // Runner standing dead-center at the midpoint (111m from both vertices, 0m off trail)
+        val midpointRunner = LatLngPoint(41.001, -81.700)
+        val crossTrackMeters = GpsMathEngine.minDistanceToRouteMeters(midpointRunner, path)
+        assertTrue("Expected ~0m off-route on segment midpoint, got $crossTrackMeters", crossTrackMeters < 1.0)
+
+        // Runner truly 60m east of the trail segment -> off-route (> 45m)
+        val trulyOffRoute = LatLngPoint(41.001, -81.69925)
+        val offDist = GpsMathEngine.minDistanceToRouteMeters(trulyOffRoute, path)
+        assertTrue("Expected > 45m off-route, got $offDist", offDist > 45.0)
+    }
+
+    @Test
+    fun stepProgressionRecoversFromWideCornerCut() {
+        val steps = listOf(
+            RouteStep("Turn right onto Oak Trail", 200.0, LatLngPoint(41.0000, -81.7000)),
+            RouteStep("Turn left onto Lake Greenway", 350.0, LatLngPoint(41.0008, -81.7000)),
+            RouteStep("Arrive at start", 0.0, LatLngPoint(41.0020, -81.7000))
+        )
+        // Runner cut corner past step 0 (~80m away) and is now 12m from step 1
+        val runnerPos = LatLngPoint(41.0007, -81.7000)
+        val progress = GpsMathEngine.evaluateStepProgression(
+            point = runnerPos,
+            steps = steps,
+            currentStepIndex = 0,
+            lastSpokenStepIndex = -1,
+            lastHapticStepIndex = -1
+        )
+        assertTrue("Expected progression past step 0, got ${progress.nextStepIndex}", progress.nextStepIndex >= 1)
+    }
+
+    @Test
     fun gpsMovementFiltersDriftInaccuracyAndTeleports() {
         val origin = LatLngPoint(41.3857, -81.7058)
-        // Stationary drift (< 2.5m) rejected
         val tinyDrift = LatLngPoint(41.385705, -81.7058)
         assertFalse(GpsMathEngine.evaluateGpsFixMovement(origin, tinyDrift, 10f).accepted)
 
-        // Poor accuracy (> 80m) rejected
         val normalStep = LatLngPoint(41.38585, -81.7058)
         assertFalse(GpsMathEngine.evaluateGpsFixMovement(origin, normalStep, 95f).accepted)
 
-        // Valid ~16m stride accepted
         val valid = GpsMathEngine.evaluateGpsFixMovement(origin, normalStep, 8f)
         assertTrue(valid.accepted)
         assertTrue(valid.deltaMeters in 14.0..20.0)
 
-        // Teleport (> 250m) rejected
         val teleport = LatLngPoint(41.395, -81.7058)
         assertFalse(GpsMathEngine.evaluateGpsFixMovement(origin, teleport, 5f).accepted)
     }
 
     @Test
     fun livePaceComputesFromSpeedAndDistance() {
-        // 3.15 m/s -> ~510 s/mi -> 8'31"
         val fromSpeed = GpsMathEngine.computeLiveGpsPace(0.0, 0L, 3.15f)
         assertEquals("8'31\"", fromSpeed.formatted)
 
-        // 1.0 mi in 480s -> 8'00"
         val fromDist = GpsMathEngine.computeLiveGpsPace(1.0, 480L, null)
         assertEquals("8'00\"", fromDist.formatted)
         assertEquals(480, fromDist.secondsPerMile)
+    }
+
+    @Test
+    fun unitSystemFormatsImperialAndMetricAccurately() {
+        assertEquals("3.10 mi", UnitSystem.IMPERIAL.formatDistance(3.1))
+        assertEquals("5.00 km", UnitSystem.METRIC.formatDistance(3.10686))
+        assertEquals("5'00\"", UnitSystem.METRIC.formatPaceFromSecondsPerMile(483))
+        assertEquals("20°C", UnitSystem.METRIC.formatTemperature(68))
+    }
+
+    @Test
+    fun runnerBadgesEngineDetectsNewlyUnlockedMilestones() {
+        val before = emptyList<RunActivityEntity>()
+        val morning5k = RunActivityEntity(
+            id = "run_1",
+            routeTitle = "Dawn Loop",
+            distanceMiles = 3.15,
+            durationSeconds = 1580L,
+            avgPace = "8'21\"",
+            avgHeartRate = 150,
+            calories = 330,
+            completedAtIso = "2026-12-22T06:15:00Z"
+        )
+        val unlocked = RunnerBadgesEngine.newlyUnlockedBadges(
+            previousActivities = before,
+            updatedActivities = listOf(morning5k),
+            emergencyContactCount = 1,
+            zoneId = ZoneOffset.UTC
+        ).map { it.id }.toSet()
+
+        assertTrue(unlocked.contains("early_bird"))
+        assertTrue(unlocked.contains("pace_5k"))
+        assertFalse(unlocked.contains("pace_10k"))
     }
 
     @Test
@@ -67,11 +133,9 @@ class PacePlotDomainEnginesTest {
     @Test
     fun safeRouteScoringAppliesArchitectureTagWeights() {
         val idealPath = OsmSegmentTags(highway = "footway", lit = "yes", sidewalk = "both")
-        // 65 + 15 + 10 + 8 = 98
         assertEquals(98, SafeRouteCalculator.scoreSegment(idealPath))
 
         val arterialNoSidewalk = OsmSegmentTags(highway = "primary", lit = null, sidewalk = "no")
-        // 65 - 30 - 8 = 27
         assertEquals(27, SafeRouteCalculator.scoreSegment(arterialNoSidewalk))
 
         val breakdown = SafeRouteCalculator.evaluateRouteSafety(listOf(idealPath), SurfaceStyle.GREENWAYS)
@@ -81,15 +145,12 @@ class PacePlotDomainEnginesTest {
 
     @Test
     fun bleHeartRateParserSupports8BitAnd16BitGattFrames() {
-        // 8-bit format (bit 0 = 0), BPM = 152
         val frame8 = byteArrayOf(0x00, 152.toByte())
         assertEquals(152, HeartRateZoneCalculator.parseBleHeartRateMeasurement(frame8))
 
-        // 16-bit little-endian format (bit 0 = 1), BPM = 185 (0x00B9)
         val frame16 = byteArrayOf(0x01, 0xB9.toByte(), 0x00)
         assertEquals(185, HeartRateZoneCalculator.parseBleHeartRateMeasurement(frame16))
 
-        // Out-of-range BPM rejected
         val invalid = byteArrayOf(0x00, 10)
         assertNull(HeartRateZoneCalculator.parseBleHeartRateMeasurement(invalid))
     }
@@ -104,18 +165,21 @@ class PacePlotDomainEnginesTest {
 
     @Test
     fun distanceForDurationComputesExpectedMiles() {
-        // 30 min at 10'00"/mi (600 s/mi) = 3.0 miles
         assertEquals(3.0, SafeRouteCalculator.distanceMilesForDuration(30, 600), 0.01)
-        // 30 min at 8'30"/mi (510 s/mi) = 3.5 miles
         assertEquals(3.5, SafeRouteCalculator.distanceMilesForDuration(30, 510), 0.01)
     }
 
     @Test
-    fun rotationSeedProducesDistinctLoopAnchors() {
+    fun rotationSeedAndScaleFactorAdjustLoopAnchors() {
         val origin = LatLngPoint(41.3857, -81.7058)
         val seed0 = SafeRouteCalculator.generateLoopAnchors(origin, 3.1, variantIndex = 0, rotationSeed = 0)
         val seed1 = SafeRouteCalculator.generateLoopAnchors(origin, 3.1, variantIndex = 0, rotationSeed = 1)
         val diffMeters = GpsMathEngine.haversineDistanceMeters(seed0[1], seed1[1])
         assertTrue("Expected rotated anchors to differ by > 100m, got $diffMeters", diffMeters > 100.0)
+
+        val scaledDown = SafeRouteCalculator.generateLoopAnchors(origin, 3.1, variantIndex = 0, rotationSeed = 0, radiusScaleFactor = 0.6)
+        val rBase = GpsMathEngine.haversineDistanceMeters(origin, seed0[1])
+        val rScaled = GpsMathEngine.haversineDistanceMeters(origin, scaledDown[1])
+        assertTrue("Expected scaled radius ($rScaled) < base radius ($rBase)", rScaled < rBase * 0.75)
     }
 }

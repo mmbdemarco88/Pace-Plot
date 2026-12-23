@@ -25,6 +25,7 @@ import com.stridecircuit.paceplot.domain.GpsMathEngine
 import com.stridecircuit.paceplot.domain.LatLngPoint
 import com.stridecircuit.paceplot.domain.PlannedRoute
 import com.stridecircuit.paceplot.domain.RunTelemetry
+import com.stridecircuit.paceplot.domain.UnitSystem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,13 +38,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Foreground Navigation Service (`FOREGROUND_SERVICE_LOCATION`) managing continuous GPS polling
- * via FusedLocationProviderClient, 35m spoken turn warnings, 10m haptic pulses, off-route alerts,
- * and an indoor/emulator simulation mode for zero-friction testing.
+ * Foreground Navigation Service (`FOREGROUND_SERVICE_LOCATION`) managing continuous GPS polling,
+ * 35m spoken turn warnings, 14m haptic pulses, spoken mile/km split coaching,
+ * segment-accurate off-route detection with automatic OSRM rejoin rerouting,
+ * and an indoor/emulator simulation mode.
  */
 class NavigationService : Service() {
 
@@ -53,10 +54,13 @@ class NavigationService : Service() {
 
     private var timerJob: Job? = null
     private var simJob: Job? = null
+    private var rerouteJob: Job? = null
     private var lastAcceptedCoord: LatLngPoint? = null
     private var lastSpokenStepIndex = -1
     private var lastHapticStepIndex = -1
     private var lastOffRouteSpokenMs = 0L
+    private var offRouteSinceMs: Long? = null
+    private var lastRerouteAttemptMs = 0L
 
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -96,16 +100,21 @@ class NavigationService : Service() {
 
     private fun startNavigation(simulate: Boolean) {
         val route = activeRoute
-        lastAcceptedCoord = route?.path?.firstOrNull()
+        // In live GPS mode, wait for the first real GPS fix instead of seeding from route[0],
+        // preventing >250m teleport rejections when starting slightly away from the loop pin.
+        lastAcceptedCoord = if (simulate) route?.path?.firstOrNull() else null
         lastSpokenStepIndex = -1
         lastHapticStepIndex = -1
+        offRouteSinceMs = null
+        lastRerouteAttemptMs = 0L
+        _reroutedRoute.value = null
 
         val firstInstruction = route?.steps?.firstOrNull()?.instruction ?: "Follow your safe loop"
         _telemetry.value = RunTelemetry(
             isNavigating = true,
             isPaused = false,
             isSimulationMode = simulate,
-            currentPoint = lastAcceptedCoord,
+            currentPoint = lastAcceptedCoord ?: route?.path?.firstOrNull(),
             breadcrumbs = listOfNotNull(lastAcceptedCoord),
             nextInstruction = firstInstruction,
             isVoiceMuted = voiceEngine.isMuted
@@ -151,7 +160,6 @@ class NavigationService : Service() {
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasFine) {
-            // Gracefully fall back to simulation if user hasn't granted fine location yet
             startSimulationLoop(activeRoute)
             return
         }
@@ -170,10 +178,13 @@ class NavigationService : Service() {
         simJob?.cancel()
         val path = route?.path ?: return
         if (path.size < 2) return
+        if (lastAcceptedCoord == null) {
+            lastAcceptedCoord = path.first()
+        }
         simJob = serviceScope.launch {
             var idx = 1
             while (isActive && idx < path.size) {
-                delay(1500L)
+                delay(1400L)
                 if (_telemetry.value.isPaused) continue
                 val pt = path[idx]
                 handleLocationFix(pt, accuracyMeters = 5f, speedMps = 3.15f)
@@ -202,10 +213,24 @@ class NavigationService : Service() {
         }
         val isOffRoute = route != null && offRouteMeters > GpsMathEngine.OFF_ROUTE_THRESHOLD_METERS
         val nowMs = System.currentTimeMillis()
-        if (isOffRoute && nowMs - lastOffRouteSpokenMs > 25_000L) {
-            lastOffRouteSpokenMs = nowMs
-            voiceEngine.speak("Off route. Return toward your highlighted safe loop.")
-            voiceEngine.vibrateTurnPulse(urgent = true)
+
+        if (isOffRoute) {
+            if (offRouteSinceMs == null) offRouteSinceMs = nowMs
+            if (nowMs - lastOffRouteSpokenMs > 25_000L) {
+                lastOffRouteSpokenMs = nowMs
+                voiceEngine.speak("Off route. Calculating safe connector back to your loop.")
+                voiceEngine.vibrateTurnPulse(urgent = true)
+            }
+            val offDurationMs = nowMs - (offRouteSinceMs ?: nowMs)
+            if (offDurationMs >= 10_000L &&
+                nowMs - lastRerouteAttemptMs >= 25_000L &&
+                rerouteJob?.isActive != true
+            ) {
+                lastRerouteAttemptMs = nowMs
+                triggerAutoReroute(point, route)
+            }
+        } else {
+            offRouteSinceMs = null
         }
 
         var stepIndex = current.currentStepIndex
@@ -213,26 +238,46 @@ class NavigationService : Service() {
         var distToTurn = current.distanceToNextTurnMeters
 
         if (route != null && route.steps.isNotEmpty()) {
-            val safeIdx = stepIndex.coerceIn(0, route.steps.lastIndex)
-            val step = route.steps[safeIdx]
-            distToTurn = GpsMathEngine.haversineDistanceMeters(point, step.maneuverLocation)
-            nextInstruction = step.instruction
+            val progress = GpsMathEngine.evaluateStepProgression(
+                point = point,
+                steps = route.steps,
+                currentStepIndex = stepIndex,
+                lastSpokenStepIndex = lastSpokenStepIndex,
+                lastHapticStepIndex = lastHapticStepIndex
+            )
+            val evaluatedStepIdx = stepIndex.coerceIn(0, route.steps.lastIndex)
+            distToTurn = progress.distanceToManeuverMeters
+            nextInstruction = route.steps[progress.nextStepIndex.coerceIn(0, route.steps.lastIndex)].instruction
 
-            if (distToTurn <= GpsMathEngine.ADVANCE_VOICE_WARNING_METERS && lastSpokenStepIndex < safeIdx) {
-                lastSpokenStepIndex = safeIdx
+            if (progress.shouldSpeakAdvanceWarning) {
+                lastSpokenStepIndex = evaluatedStepIdx
+                val step = route.steps[evaluatedStepIdx]
                 voiceEngine.speak("In ${distToTurn.roundToInt()} meters, ${step.instruction}")
             }
-            if (distToTurn <= GpsMathEngine.HAPTIC_TURN_PULSE_METERS && lastHapticStepIndex < safeIdx) {
-                lastHapticStepIndex = safeIdx
+            if (progress.shouldVibrateTurn) {
+                lastHapticStepIndex = evaluatedStepIdx
                 voiceEngine.vibrateTurnPulse(urgent = false)
-                if (safeIdx < route.steps.lastIndex) {
-                    stepIndex = safeIdx + 1
-                    nextInstruction = route.steps[stepIndex].instruction
-                }
             }
+            stepIndex = progress.nextStepIndex
         }
 
         val pace = GpsMathEngine.computeLiveGpsPace(newDistance, current.elapsedSeconds, speedMps)
+        val effectivePaceSec = pace.secondsPerMile ?: current.currentPaceSecondsPerMile
+
+        // Spoken Mile / Kilometer Split Audio Coaching
+        val unit = activeUnitSystem
+        val completedSplits = unit.toDisplayDistance(newDistance).toInt()
+        var lastAnnounced = current.lastAnnouncedSplit
+        if (completedSplits >= 1 && completedSplits > lastAnnounced) {
+            lastAnnounced = completedSplits
+            val spokenPace = formatSpokenPace(effectivePaceSec, unit)
+            voiceEngine.speak(
+                "${unit.splitSingular} $completedSplits complete. $spokenPace",
+                flush = false
+            )
+            voiceEngine.vibrateTurnPulse(urgent = false)
+        }
+
         val updatedBreadcrumbs = if (movement.accepted) {
             (current.breadcrumbs + point).takeLast(1500)
         } else {
@@ -242,17 +287,61 @@ class NavigationService : Service() {
         val updated = current.copy(
             distanceMiles = newDistance,
             currentPaceFormatted = if (pace.secondsPerMile != null) pace.formatted else current.currentPaceFormatted,
-            currentPaceSecondsPerMile = pace.secondsPerMile ?: current.currentPaceSecondsPerMile,
+            currentPaceSecondsPerMile = effectivePaceSec,
             currentPoint = point,
             breadcrumbs = updatedBreadcrumbs,
             currentStepIndex = stepIndex,
             nextInstruction = nextInstruction,
             distanceToNextTurnMeters = distToTurn,
             isOffRoute = isOffRoute,
+            lastAnnouncedSplit = lastAnnounced,
             caloriesBurned = (newDistance * 105.0).roundToInt()
         )
         _telemetry.value = updated
         updateNotification(updated)
+    }
+
+    private fun triggerAutoReroute(runnerPoint: LatLngPoint, currentRoute: PlannedRoute) {
+        rerouteJob = serviceScope.launch {
+            _telemetry.update { it.copy(isRerouting = true) }
+            val app = application as? PacePlotApplication
+            val rejoined = app?.repository?.generateOffRouteRejoin(
+                runnerPoint = runnerPoint,
+                activeRoute = currentRoute,
+                targetPaceSeconds = targetPaceSeconds
+            )
+            if (rejoined != null && _telemetry.value.isNavigating) {
+                activeRoute = rejoined
+                _reroutedRoute.value = rejoined
+                lastSpokenStepIndex = -1
+                lastHapticStepIndex = -1
+                offRouteSinceMs = null
+                val firstCue = rejoined.steps.firstOrNull()?.instruction ?: "Continue toward loop"
+                _telemetry.update {
+                    it.copy(
+                        currentStepIndex = 0,
+                        nextInstruction = firstCue,
+                        isOffRoute = false,
+                        isRerouting = false
+                    )
+                }
+                voiceEngine.speak("Rerouted. $firstCue")
+            } else {
+                _telemetry.update { it.copy(isRerouting = false) }
+            }
+        }
+    }
+
+    private fun formatSpokenPace(secondsPerMile: Int?, unit: UnitSystem): String {
+        if (secondsPerMile == null || secondsPerMile <= 0) return "Keep up the steady rhythm."
+        val displaySec = if (unit == UnitSystem.METRIC) {
+            (secondsPerMile / 1.609344).roundToInt()
+        } else {
+            secondsPerMile
+        }
+        val mins = displaySec / 60
+        val secs = displaySec % 60
+        return "Average pace $mins minutes $secs seconds per ${unit.splitSingular.lowercase()}."
     }
 
     private fun togglePause(paused: Boolean) {
@@ -264,11 +353,12 @@ class NavigationService : Service() {
     private fun stopNavigation() {
         timerJob?.cancel()
         simJob?.cancel()
+        rerouteJob?.cancel()
         try {
             fusedLocationClient.removeLocationUpdates(locationCallback)
         } catch (_: Exception) {
         }
-        _telemetry.update { it.copy(isNavigating = false, isPaused = false) }
+        _telemetry.update { it.copy(isNavigating = false, isPaused = false, isRerouting = false) }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -283,11 +373,13 @@ class NavigationService : Service() {
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val distText = String.format(Locale.US, "%.2f mi", state.distanceMiles)
+        val unit = activeUnitSystem
+        val distText = unit.formatDistance(state.distanceMiles)
+        val paceText = unit.formatPaceFromSecondsPerMile(state.currentPaceSecondsPerMile)
         val timeText = GpsMathEngine.formatElapsedTime(state.elapsedSeconds)
         return NotificationCompat.Builder(this, PacePlotApplication.CHANNEL_NAVIGATION)
             .setSmallIcon(R.drawable.ic_launcher_paceplot)
-            .setContentTitle("Pace Plot • $distText • ${state.currentPaceFormatted}/mi")
+            .setContentTitle("Pace Plot • $distText • $paceText${unit.paceUnit}")
             .setContentText("$timeText — ${state.nextInstruction}")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -303,6 +395,7 @@ class NavigationService : Service() {
     override fun onDestroy() {
         timerJob?.cancel()
         simJob?.cancel()
+        rerouteJob?.cancel()
         voiceEngine.shutdown()
         serviceScope.cancel()
         super.onDestroy()
@@ -320,11 +413,28 @@ class NavigationService : Service() {
         @Volatile
         var activeRoute: PlannedRoute? = null
 
+        @Volatile
+        var activeUnitSystem: UnitSystem = UnitSystem.IMPERIAL
+
+        @Volatile
+        var targetPaceSeconds: Int = 510
+
         private val _telemetry = MutableStateFlow(RunTelemetry())
         val telemetry: StateFlow<RunTelemetry> = _telemetry.asStateFlow()
 
-        fun start(context: Context, route: PlannedRoute, simulate: Boolean) {
+        private val _reroutedRoute = MutableStateFlow<PlannedRoute?>(null)
+        val reroutedRoute: StateFlow<PlannedRoute?> = _reroutedRoute.asStateFlow()
+
+        fun start(
+            context: Context,
+            route: PlannedRoute,
+            simulate: Boolean,
+            unitSystem: UnitSystem = UnitSystem.IMPERIAL,
+            paceSeconds: Int = 510
+        ) {
             activeRoute = route
+            activeUnitSystem = unitSystem
+            targetPaceSeconds = paceSeconds
             val intent = Intent(context, NavigationService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_SIMULATE, simulate)

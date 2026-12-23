@@ -76,14 +76,15 @@ class OsrmRoutingClient(
         variantIndex: Int = 0,
         rotationSeed: Int = 0
     ): PlannedRoute {
-        val anchors = SafeRouteCalculator.generateLoopAnchors(
+        val initialAnchors = SafeRouteCalculator.generateLoopAnchors(
             origin = origin,
             targetDistanceMiles = targetDistanceMiles,
             variantIndex = variantIndex,
-            rotationSeed = rotationSeed
+            rotationSeed = rotationSeed,
+            radiusScaleFactor = 1.0
         )
-        return routeAlongAnchors(
-            anchors = anchors,
+        val initial = routeAlongAnchors(
+            anchors = initialAnchors,
             origin = origin,
             targetDistanceMiles = targetDistanceMiles,
             locationName = locationName,
@@ -93,6 +94,95 @@ class OsrmRoutingClient(
             customTitle = null,
             customTag = null
         )
+
+        // Proportional radius refinement when street grid detours cause >18% distance error
+        val target = targetDistanceMiles.coerceAtLeast(0.5)
+        val relativeError = kotlin.math.abs(initial.distanceMiles - target) / target
+        if (relativeError > 0.18 && initial.distanceMiles > 0.15 && initial.id.startsWith("osrm-")) {
+            val calibratedScale = (target / initial.distanceMiles).coerceIn(0.42, 2.25)
+            val refinedAnchors = SafeRouteCalculator.generateLoopAnchors(
+                origin = origin,
+                targetDistanceMiles = targetDistanceMiles,
+                variantIndex = variantIndex,
+                rotationSeed = rotationSeed,
+                radiusScaleFactor = calibratedScale
+            )
+            val refined = routeAlongAnchors(
+                anchors = refinedAnchors,
+                origin = origin,
+                targetDistanceMiles = targetDistanceMiles,
+                locationName = locationName,
+                surfaceStyle = surfaceStyle,
+                targetPaceSeconds = targetPaceSeconds,
+                variantIndex = variantIndex,
+                customTitle = null,
+                customTag = null
+            )
+            val refinedError = kotlin.math.abs(refined.distanceMiles - target)
+            val initialError = kotlin.math.abs(initial.distanceMiles - target)
+            if (refinedError < initialError) {
+                return refined
+            }
+        }
+        return initial
+    }
+
+    /**
+     * Generates a pedestrian rejoin connector from [runnerPoint] back onto [activeRoute]
+     * and splices the remaining loop so off-route runners are guided back seamlessly.
+     */
+    suspend fun generateOffRouteRejoin(
+        runnerPoint: LatLngPoint,
+        activeRoute: PlannedRoute,
+        targetPaceSeconds: Int
+    ): PlannedRoute? = withContext(Dispatchers.IO) {
+        if (activeRoute.path.size < 2) return@withContext null
+        val rejoinIndex = activeRoute.path.indices.minByOrNull { idx ->
+            GpsMathEngine.haversineDistanceMeters(runnerPoint, activeRoute.path[idx])
+        } ?: return@withContext null
+        val rejoinTarget = activeRoute.path[rejoinIndex]
+
+        val coordString = String.format(
+            Locale.US,
+            "%.6f,%.6f;%.6f,%.6f",
+            runnerPoint.lng,
+            runnerPoint.lat,
+            rejoinTarget.lng,
+            rejoinTarget.lat
+        )
+        val url = "https://router.project-osrm.org/route/v1/foot/$coordString?overview=full&geometries=geojson&steps=true"
+        try {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "PacePlotAndroid/1.0 (com.stridecircuit.paceplot)")
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext null
+                val connector = parseOsrmResponse(
+                    jsonBody = response.body?.string().orEmpty(),
+                    locationName = activeRoute.locationName,
+                    surfaceStyle = activeRoute.surfaceStyle,
+                    targetPaceSeconds = targetPaceSeconds,
+                    variantIndex = activeRoute.variantIndex
+                ) ?: return@withContext null
+
+                val remainingPath = activeRoute.path.drop(rejoinIndex)
+                val mergedPath = connector.path + remainingPath.drop(1)
+                val mergedDist = GpsMathEngine.computePathDistanceMiles(mergedPath)
+                val mergedSteps = connector.steps.dropLast(1) +
+                    RouteStep("Rejoin ${activeRoute.title}", 20.0, rejoinTarget, activeRoute.title) +
+                    activeRoute.steps
+                activeRoute.copy(
+                    path = mergedPath,
+                    distanceMiles = mergedDist,
+                    estimatedMinutes = max(1, ((mergedDist * targetPaceSeconds) / 60.0).roundToInt()),
+                    steps = mergedSteps,
+                    aiTag = "Auto-Rerouted"
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**

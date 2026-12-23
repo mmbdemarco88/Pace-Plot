@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.EditLocationAlt
+import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Pause
@@ -71,6 +72,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import com.stridecircuit.paceplot.domain.CompletedRunSummary
 import com.stridecircuit.paceplot.domain.GeocodedPlace
 import com.stridecircuit.paceplot.domain.GpsMathEngine
 import com.stridecircuit.paceplot.domain.LatLngPoint
@@ -78,6 +81,7 @@ import com.stridecircuit.paceplot.domain.LoopGoalMode
 import com.stridecircuit.paceplot.domain.PlannedRoute
 import com.stridecircuit.paceplot.domain.RunTelemetry
 import com.stridecircuit.paceplot.domain.SurfaceStyle
+import com.stridecircuit.paceplot.domain.UnitSystem
 import com.stridecircuit.paceplot.ui.PacePlotUiState
 import com.stridecircuit.paceplot.ui.components.MapLibreMapView
 import com.stridecircuit.paceplot.ui.theme.AmberCaution
@@ -85,7 +89,6 @@ import com.stridecircuit.paceplot.ui.theme.CrimsonSos
 import com.stridecircuit.paceplot.ui.theme.EmeraldSafe
 import com.stridecircuit.paceplot.ui.theme.Obsidian900
 import com.stridecircuit.paceplot.ui.theme.Terracotta
-import java.util.Locale
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -97,6 +100,7 @@ fun PlannerScreen(
     onSearchQueryChange: (String) -> Unit,
     onSelectPlace: (GeocodedPlace) -> Unit,
     onUseMyLocation: () -> Unit,
+    onToggleUnitSystem: () -> Unit,
     onGoalModeChange: (LoopGoalMode) -> Unit,
     onDistanceChange: (Double) -> Unit,
     onDistanceChangeFinished: () -> Unit,
@@ -115,8 +119,11 @@ fun PlannerScreen(
     onStartNav: (simulate: Boolean) -> Unit,
     onPauseResume: () -> Unit,
     onToggleMute: () -> Unit,
-    onStopRun: () -> Unit
+    onStopRun: () -> Unit,
+    onDismissRunSummary: () -> Unit,
+    onShareRunSummary: (CompletedRunSummary) -> Unit
 ) {
+    val unit = state.unitSystem
     val alternatePaths = state.routeOptions
         .filterIndexed { idx, _ -> idx != state.selectedRouteIndex }
         .map { it.path }
@@ -125,6 +132,16 @@ fun PlannerScreen(
         telemetry.isNavigating -> 0.56f
         state.isEditRouteMode -> 0.78f
         else -> 0.44f
+    }
+
+    // Post-Run Celebration Summary Modal
+    state.completedRunSummary?.let { summary ->
+        PostRunSummaryDialog(
+            summary = summary,
+            unitSystem = unit,
+            onShare = { onShareRunSummary(summary) },
+            onDismiss = onDismissRunSummary
+        )
     }
 
     Column(
@@ -142,6 +159,7 @@ fun PlannerScreen(
                 center = state.origin,
                 routePath = state.activeRoute?.path.orEmpty(),
                 alternatePaths = alternatePaths,
+                breadcrumbPath = if (telemetry.isNavigating) telemetry.breadcrumbs else emptyList(),
                 runnerPoint = if (telemetry.isNavigating) telemetry.currentPoint else null,
                 customWaypoints = state.customWaypoints,
                 isEditRouteMode = state.isEditRouteMode && !telemetry.isNavigating,
@@ -176,7 +194,11 @@ fun PlannerScreen(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (telemetry.isOffRoute) "OFF ROUTE — RETURN TO LOOP" else "NEXT MANEUVER",
+                                text = when {
+                                    telemetry.isRerouting -> "REROUTING BACK TO SAFE LOOP..."
+                                    telemetry.isOffRoute -> "OFF ROUTE — AUTO-CONNECTING"
+                                    else -> "NEXT MANEUVER"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (telemetry.isOffRoute) Color.White else Terracotta
                             )
@@ -202,6 +224,7 @@ fun PlannerScreen(
             else if (state.isEditRouteMode) {
                 ReshapeStudioTopHud(
                     route = state.activeRoute,
+                    unitSystem = unit,
                     pinCount = state.customWaypoints.size,
                     isSnapping = state.isGeneratingRoute,
                     modifier = Modifier
@@ -221,7 +244,7 @@ fun PlannerScreen(
                         .align(Alignment.BottomCenter)
                 )
             }
-            // 3. Normal Planner Overlays: Search + Weather + Reshape Pill + My Location FAB
+            // 3. Normal Planner Overlays: Search + Weather + Unit Toggle + Reshape Pill + My Location FAB
             else {
                 Column(
                     modifier = Modifier
@@ -308,29 +331,50 @@ fun PlannerScreen(
                         }
                     }
 
-                    state.weather?.let { weather ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 8.dp)
+                    ) {
+                        state.weather?.let { weather ->
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                shadowElevation = 4.dp
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.WbSunny,
+                                        contentDescription = null,
+                                        tint = AmberCaution,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "${unit.formatTemperature(weather.tempF)} • ${weather.condition} • ${weather.rainProbPct}% rain",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
+                        }
+
+                        // Instant mi / km Unit Toggle Pill
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            color = Obsidian900.copy(alpha = 0.90f),
                             shadowElevation = 4.dp,
-                            modifier = Modifier.padding(top = 8.dp)
+                            modifier = Modifier.clickable { onToggleUnitSystem() }
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.WbSunny,
-                                    contentDescription = null,
-                                    tint = AmberCaution,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "${weather.tempF}°F • ${weather.condition} • ${weather.rainProbPct}% rain",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
+                            Text(
+                                text = if (unit == UnitSystem.IMPERIAL) "MI ⇄ KM" else "KM ⇄ MI",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
                         }
                     }
                 }
@@ -409,6 +453,7 @@ fun PlannerScreen(
             when {
                 telemetry.isNavigating -> ActiveRunHud(
                     telemetry = telemetry,
+                    unitSystem = unit,
                     liveHrBpm = liveHrBpm,
                     onPauseResume = onPauseResume,
                     onToggleMute = onToggleMute,
@@ -446,8 +491,156 @@ fun PlannerScreen(
 }
 
 @Composable
+private fun PostRunSummaryDialog(
+    summary: CompletedRunSummary,
+    unitSystem: UnitSystem,
+    onShare: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(EmeraldSafe.copy(alpha = 0.18f))
+                    ) {
+                        Icon(
+                            Icons.Default.EmojiEvents,
+                            contentDescription = null,
+                            tint = EmeraldSafe,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "Run Complete!",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = summary.routeTitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    MetricTile(
+                        label = "DISTANCE",
+                        value = unitSystem.formatDistanceValueOnly(summary.distanceMiles),
+                        unit = unitSystem.distanceUnit,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricTile(
+                        label = "TIME",
+                        value = GpsMathEngine.formatElapsedTime(summary.durationSeconds),
+                        unit = "total",
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricTile(
+                        label = "AVG PACE",
+                        value = unitSystem.formatPaceFromSecondsPerMile(summary.avgPaceSecondsPerMile),
+                        unit = unitSystem.paceUnit,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    MetricTile(
+                        label = "CALORIES",
+                        value = summary.calories.toString(),
+                        unit = "kcal",
+                        modifier = Modifier.weight(1f)
+                    )
+                    MetricTile(
+                        label = "AVG HR",
+                        value = summary.avgHeartRate.toString(),
+                        unit = "bpm",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (summary.newlyUnlockedBadges.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Terracotta.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, Terracotta.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "NEW BADGE${if (summary.newlyUnlockedBadges.size > 1) "S" else ""} UNLOCKED!",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Terracotta,
+                                fontWeight = FontWeight.Bold
+                            )
+                            summary.newlyUnlockedBadges.forEach { badge ->
+                                Text(
+                                    text = "★ ${badge.title} — ${badge.subtitle}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = onShare,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Share")
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(containerColor = Terracotta),
+                        modifier = Modifier.weight(1.2f)
+                    ) {
+                        Text("Done", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReshapeStudioTopHud(
     route: PlannedRoute?,
+    unitSystem: UnitSystem,
     pinCount: Int,
     isSnapping: Boolean,
     modifier: Modifier = Modifier
@@ -500,7 +693,7 @@ private fun ReshapeStudioTopHud(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = String.format(Locale.US, "%.2f mi • %dm", route.distanceMiles, route.estimatedMinutes),
+                            text = "${unitSystem.formatDistance(route.distanceMiles)} • ${route.estimatedMinutes}m",
                             style = MaterialTheme.typography.labelLarge,
                             fontFamily = FontFamily.Monospace,
                             color = Color.White
@@ -658,6 +851,7 @@ private fun RoutePlannerControls(
     onStartNav: (simulate: Boolean) -> Unit
 ) {
     val route = state.activeRoute
+    val unit = state.unitSystem
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -739,6 +933,7 @@ private fun RoutePlannerControls(
                 itemsIndexed(state.routeOptions) { idx, option ->
                     AiRouteOptionCard(
                         route = option,
+                        unitSystem = unit,
                         isSelected = idx == state.selectedRouteIndex,
                         onClick = { onSelectRouteOption(idx) }
                     )
@@ -748,6 +943,7 @@ private fun RoutePlannerControls(
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 AiRouteOptionCard(
                     route = route,
+                    unitSystem = unit,
                     isSelected = true,
                     onClick = {},
                     fullWidth = true
@@ -805,7 +1001,7 @@ private fun RoutePlannerControls(
                     ) {
                         Text("Target Distance", style = MaterialTheme.typography.labelLarge)
                         Text(
-                            text = String.format(Locale.US, "%.1f mi", state.targetDistanceMiles),
+                            text = unit.formatDistance(state.targetDistanceMiles, decimals = 1),
                             style = MaterialTheme.typography.labelLarge,
                             fontFamily = FontFamily.Monospace,
                             color = Terracotta,
@@ -827,12 +1023,7 @@ private fun RoutePlannerControls(
                     ) {
                         Text("Target Run Time", style = MaterialTheme.typography.labelLarge)
                         Text(
-                            text = String.format(
-                                Locale.US,
-                                "%d min (~%.1f mi)",
-                                state.targetDurationMinutes,
-                                state.targetDistanceMiles
-                            ),
+                            text = "${state.targetDurationMinutes} min (~${unit.formatDistance(state.targetDistanceMiles, decimals = 1)})",
                             style = MaterialTheme.typography.labelLarge,
                             fontFamily = FontFamily.Monospace,
                             color = Terracotta,
@@ -849,17 +1040,12 @@ private fun RoutePlannerControls(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        listOf(
-                            450 to "7'30\"",
-                            510 to "8'30\"",
-                            570 to "9'30\"",
-                            630 to "10'30\"",
-                            720 to "12'00\""
-                        ).forEach { (sec, label) ->
+                        listOf(450, 510, 570, 630, 720).forEach { sec ->
+                            val label = unit.formatPaceFromSecondsPerMile(sec) + unit.paceUnit
                             FilterChip(
                                 selected = state.targetPaceSeconds == sec,
                                 onClick = { onPaceChange(sec) },
-                                label = { Text("$label/mi") }
+                                label = { Text(label) }
                             )
                         }
                     }
@@ -933,6 +1119,7 @@ private fun RoutePlannerControls(
 @Composable
 private fun AiRouteOptionCard(
     route: PlannedRoute,
+    unitSystem: UnitSystem,
     isSelected: Boolean,
     onClick: () -> Unit,
     fullWidth: Boolean = false
@@ -1014,7 +1201,7 @@ private fun AiRouteOptionCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = String.format(Locale.US, "%.2f mi", route.distanceMiles),
+                    text = unitSystem.formatDistance(route.distanceMiles),
                     style = MaterialTheme.typography.labelLarge,
                     fontFamily = FontFamily.Monospace,
                     color = Terracotta,
@@ -1026,7 +1213,7 @@ private fun AiRouteOptionCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "+${route.elevationGainFeet} ft",
+                    text = unitSystem.formatElevation(route.elevationGainFeet),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1062,6 +1249,7 @@ private fun SafetyMicroPill(text: String) {
 @Composable
 private fun ActiveRunHud(
     telemetry: RunTelemetry,
+    unitSystem: UnitSystem,
     liveHrBpm: Int?,
     onPauseResume: () -> Unit,
     onToggleMute: () -> Unit,
@@ -1079,14 +1267,14 @@ private fun ActiveRunHud(
         ) {
             MetricTile(
                 label = "DISTANCE",
-                value = String.format(Locale.US, "%.2f", telemetry.distanceMiles),
-                unit = "mi",
+                value = unitSystem.formatDistanceValueOnly(telemetry.distanceMiles),
+                unit = unitSystem.distanceUnit,
                 modifier = Modifier.weight(1f)
             )
             MetricTile(
                 label = "PACE",
-                value = telemetry.currentPaceFormatted,
-                unit = "/mi",
+                value = unitSystem.formatPaceFromSecondsPerMile(telemetry.currentPaceSecondsPerMile),
+                unit = unitSystem.paceUnit,
                 modifier = Modifier.weight(1f)
             )
             MetricTile(
