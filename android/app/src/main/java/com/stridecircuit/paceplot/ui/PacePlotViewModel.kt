@@ -3,7 +3,6 @@ package com.stridecircuit.paceplot.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.stridecircuit.paceplot.PacePlotApplication
@@ -41,6 +40,9 @@ import com.stridecircuit.paceplot.service.HealthConnectManager
 import com.stridecircuit.paceplot.service.NavigationService
 import com.stridecircuit.paceplot.service.SafeGuardMonitor
 import com.stridecircuit.paceplot.service.VoiceGuidanceEngine
+import com.stridecircuit.paceplot.service.WatchCourseExporter
+import com.stridecircuit.paceplot.service.WearableBridgeManager
+import com.stridecircuit.paceplot.service.WearableBridgeState
 import com.stridecircuit.paceplot.ui.components.RunShareCardRenderer
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -51,7 +53,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.File
 import java.time.Instant
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -84,6 +85,8 @@ data class PacePlotUiState(
     val subscriptionStatus: SubscriptionStatus = SubscriptionStatus.TRIAL_ACTIVE,
     val healthConnectAvailability: HealthConnectAvailability = HealthConnectAvailability.UNAVAILABLE,
     val healthConnectAuthorized: Boolean = false,
+    val healthConnectCanReadRuns: Boolean = false,
+    val isImportingWatchRuns: Boolean = false,
     val isCloudSynced: Boolean = false,
     val isSyncingCloud: Boolean = false,
     val isSigningIn: Boolean = false,
@@ -101,6 +104,18 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     private val currentLocationProvider = CurrentLocationProvider(application)
     val bleHeartRateManager = BleHeartRateManager(application)
     val healthConnectManager = HealthConnectManager(application)
+
+    val wearableBridgeManager: WearableBridgeManager = WearableBridgeManager(
+        context = application,
+        onWearHeartRate = { bpm, watchName ->
+            bleHeartRateManager.ingestWearOsHeartRate(bpm, watchName)
+        },
+        onWearCommand = { cmd ->
+            viewModelScope.launch {
+                handleWearOsCommand(cmd)
+            }
+        }
+    )
 
     private var runStartInstant: Instant? = null
     private var searchJob: Job? = null
@@ -145,6 +160,7 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     val telemetry: StateFlow<RunTelemetry> = NavigationService.telemetry
     val beaconState: StateFlow<BeaconState> = safeGuardMonitor.state
     val bleHrState: StateFlow<BleHeartRateState> = bleHeartRateManager.state
+    val wearableState: StateFlow<WearableBridgeState> = wearableBridgeManager.state
 
     val savedRoutes: StateFlow<List<SavedRouteEntity>> = repository.savedRoutes
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -170,7 +186,9 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
 
     init {
         NavigationService.activeUnitSystem = _uiState.value.unitSystem
+        wearableBridgeManager.startListening()
         refreshEnvironmentStatus()
+        refreshWatchEcosystem()
         if (currentLocationProvider.hasLocationPermission()) {
             useMyLocation()
         } else {
@@ -179,6 +197,31 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         }
         observeTelemetryAndReroutes()
         observeAuthForTwoWayCloudSync()
+    }
+
+    private fun handleWearOsCommand(command: String) {
+        when (command) {
+            WearableBridgeManager.CMD_PAUSE_RESUME -> {
+                if (telemetry.value.isNavigating) {
+                    pauseOrResumeNavigation()
+                }
+            }
+            WearableBridgeManager.CMD_START_SIM -> {
+                if (!telemetry.value.isNavigating && _uiState.value.activeRoute != null) {
+                    startNavigation(simulate = true)
+                }
+            }
+            WearableBridgeManager.CMD_START_GPS -> {
+                if (!telemetry.value.isNavigating && _uiState.value.activeRoute != null) {
+                    startNavigation(simulate = false)
+                }
+            }
+            WearableBridgeManager.CMD_STOP_RUN -> {
+                if (telemetry.value.isNavigating) {
+                    stopAndSaveRun()
+                }
+            }
+        }
     }
 
     private fun loadStoredUnitSystem(): UnitSystem {
@@ -221,11 +264,73 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val availability = healthConnectManager.checkAvailability()
             val authorized = healthConnectManager.hasAllPermissions()
+            val canReadRuns = healthConnectManager.hasReadExercisePermissions()
             _uiState.update {
                 it.copy(
                     healthConnectAvailability = availability,
                     healthConnectAuthorized = authorized,
+                    healthConnectCanReadRuns = canReadRuns,
                     isCloudSynced = repository.firebaseSync.isCloudConnected()
+                )
+            }
+        }
+    }
+
+    fun onHealthConnectPermissionsResult() {
+        viewModelScope.launch {
+            val availability = healthConnectManager.checkAvailability()
+            val authorized = healthConnectManager.hasAllPermissions()
+            val canReadRuns = healthConnectManager.hasReadExercisePermissions()
+            _uiState.update {
+                it.copy(
+                    healthConnectAvailability = availability,
+                    healthConnectAuthorized = authorized,
+                    healthConnectCanReadRuns = canReadRuns
+                )
+            }
+            if (canReadRuns) {
+                importRunsFromHealthConnect()
+            } else if (availability != HealthConnectAvailability.AVAILABLE) {
+                _uiState.update {
+                    it.copy(statusBanner = "Install or update Health Connect from Google Play to sync watch runs")
+                }
+            }
+        }
+    }
+
+    fun refreshWatchEcosystem() {
+        viewModelScope.launch {
+            wearableBridgeManager.refreshNodesAndApps()
+        }
+    }
+
+    fun importRunsFromHealthConnect(daysBack: Long = 30) {
+        if (_uiState.value.isImportingWatchRuns) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isImportingWatchRuns = true) }
+            val canRead = healthConnectManager.hasReadExercisePermissions()
+            if (!canRead) {
+                _uiState.update {
+                    it.copy(
+                        isImportingWatchRuns = false,
+                        healthConnectCanReadRuns = false,
+                        statusBanner = "Authorize Health Connect first to import watch runs"
+                    )
+                }
+                return@launch
+            }
+            val watchRuns = healthConnectManager.readRecentWatchRuns(daysBack)
+            val importedCount = repository.importWatchRuns(watchRuns)
+            val msg = when {
+                importedCount > 0 -> "Imported $importedCount new run${if (importedCount == 1) "" else "s"} from Health Connect"
+                watchRuns.isNotEmpty() -> "Watch runs already up to date (${watchRuns.size} checked)"
+                else -> "No recent watch runs found in Health Connect (last ${daysBack}d)"
+            }
+            _uiState.update {
+                it.copy(
+                    isImportingWatchRuns = false,
+                    healthConnectCanReadRuns = true,
+                    statusBanner = msg
                 )
             }
         }
@@ -273,6 +378,16 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
             telemetry.collect { t ->
                 // Pause SafeGuard immobility timer whenever the runner explicitly pauses their run
                 safeGuardMonitor.setRunPaused(t.isPaused)
+
+                if (t.isNavigating) {
+                    wearableBridgeManager.pushLiveTelemetryToWearOs(
+                        telemetry = t,
+                        routeTitle = _uiState.value.activeRoute?.title ?: "Safe Loop",
+                        unitSystem = _uiState.value.unitSystem,
+                        liveHrBpm = bleHrState.value.liveBpm,
+                        force = false
+                    )
+                }
 
                 if (t.isNavigating && beaconState.value.isBeaconActive && (t.elapsedSeconds - lastSyncElapsed >= 10L)) {
                     lastSyncElapsed = t.elapsedSeconds
@@ -611,6 +726,16 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         if (beaconState.value.isBeaconActive) {
             safeGuardMonitor.setBeaconActive(true)
         }
+        viewModelScope.launch {
+            wearableBridgeManager.sendRouteToWearOs(route, state.unitSystem)
+            wearableBridgeManager.pushLiveTelemetryToWearOs(
+                telemetry = telemetry.value.copy(isNavigating = true, isPaused = false),
+                routeTitle = route.title,
+                unitSystem = state.unitSystem,
+                liveHrBpm = bleHrState.value.liveBpm,
+                force = true
+            )
+        }
     }
 
     fun pauseOrResumeNavigation() {
@@ -618,6 +743,15 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         safeGuardMonitor.setRunPaused(willPause)
         val action = if (willPause) NavigationService.ACTION_PAUSE else NavigationService.ACTION_RESUME
         NavigationService.sendAction(app, action)
+        viewModelScope.launch {
+            wearableBridgeManager.pushLiveTelemetryToWearOs(
+                telemetry = telemetry.value.copy(isPaused = willPause),
+                routeTitle = _uiState.value.activeRoute?.title ?: "Safe Loop",
+                unitSystem = _uiState.value.unitSystem,
+                liveHrBpm = bleHrState.value.liveBpm,
+                force = true
+            )
+        }
     }
 
     fun toggleVoiceMute() {
@@ -629,6 +763,15 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         val route = _uiState.value.activeRoute
         safeGuardMonitor.setRunPaused(false)
         NavigationService.sendAction(app, NavigationService.ACTION_STOP)
+        viewModelScope.launch {
+            wearableBridgeManager.pushLiveTelemetryToWearOs(
+                telemetry = current.copy(isNavigating = false, isPaused = false),
+                routeTitle = route?.title ?: "Safe Loop",
+                unitSystem = _uiState.value.unitSystem,
+                liveHrBpm = bleHrState.value.liveBpm,
+                force = true
+            )
+        }
 
         if (current.elapsedSeconds >= 5L || current.distanceMiles >= 0.05) {
             val endTime = Instant.now()
@@ -745,20 +888,36 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         return (mins * 60 + secs).coerceIn(260, 960)
     }
 
+    fun sendActiveRouteToWearOs() {
+        val state = _uiState.value
+        val route = state.activeRoute ?: return
+        viewModelScope.launch {
+            val ok = wearableBridgeManager.sendRouteToWearOs(route, state.unitSystem)
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (ok) {
+                        wearableBridgeManager.state.value.statusMessage
+                    } else {
+                        "No Wear OS watch active — open Pace Plot on your watch or export GPX"
+                    }
+                )
+            }
+        }
+    }
+
+    fun createGarminCourseIntent(): Intent? {
+        val route = _uiState.value.activeRoute ?: return null
+        return WatchCourseExporter.createGarminConnectCourseIntent(app, route)
+    }
+
+    fun createSamsungHealthGpxIntent(): Intent? {
+        val route = _uiState.value.activeRoute ?: return null
+        return WatchCourseExporter.createSamsungHealthGpxIntent(app, route)
+    }
+
     fun createGpxShareIntent(): Intent? {
         val route = _uiState.value.activeRoute ?: return null
-        val gpxXml = GpsMathEngine.exportRouteToGpx(route)
-        val gpxDir = File(app.cacheDir, "gpx").apply { mkdirs() }
-        val fileName = route.title.lowercase().replace(Regex("[^a-z0-9]+"), "_") + ".gpx"
-        val file = File(gpxDir, fileName)
-        file.writeText(gpxXml)
-        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
-        return Intent(Intent.ACTION_SEND).apply {
-            type = "application/gpx+xml"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "Pace Plot Route: ${route.title}")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+        return WatchCourseExporter.createUniversalGpxShareIntent(app, route)
     }
 
     fun addEmergencyContact(name: String, phone: String, role: String) {
@@ -865,6 +1024,7 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
         routeJob?.cancel()
         googleSignInManager.shutdown()
         safeGuardMonitor.shutdown()
+        wearableBridgeManager.stopListening()
         bleHeartRateManager.disconnect()
         voiceEngine.shutdown()
         super.onCleared()

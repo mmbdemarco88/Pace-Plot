@@ -39,7 +39,7 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/paceplot-upload.jks"
 
-      - name: Run Unit Tests & Build Signed Release AAB
+      - name: Run Unit Tests & Build Signed Phone + Wear OS Releases
         working-directory: android
         env:
           PACEPLOT_KEYSTORE_PATH: ${{ runner.temp }}/paceplot-upload.jks
@@ -49,28 +49,41 @@ jobs:
         run: |
           export PACEPLOT_VERSION_CODE=$(( ${{ github.run_number }} + 100 ))
           export PACEPLOT_VERSION_NAME="3.0.${{ github.run_number }}"
-          echo "Building signed Play Console AAB: versionCode=${PACEPLOT_VERSION_CODE}, versionName=${PACEPLOT_VERSION_NAME}"
-          gradle testDebugUnitTest bundleRelease --no-daemon
+          echo "Building signed Play Console AAB + Wear OS release: versionCode=${PACEPLOT_VERSION_CODE}, versionName=${PACEPLOT_VERSION_NAME}"
+          gradle testDebugUnitTest :app:bundleRelease :wear:assembleRelease :wear:bundleRelease --no-daemon
 
-      - name: Prepare Signed Release AAB
-        run: cp android/app/build/outputs/bundle/release/app-release.aab PacePlot-release.aab
+      - name: Prepare Signed Release Artifacts
+        run: |
+          cp android/app/build/outputs/bundle/release/app-release.aab PacePlot-release.aab
+          cp android/wear/build/outputs/apk/release/wear-release.apk PacePlot-wear-release.apk
+          cp android/wear/build/outputs/bundle/release/wear-release.aab PacePlot-wear-release.aab
 
-      - name: Upload Signed AAB Artifact
+      - name: Upload Signed Phone & Wear OS Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: PacePlot-Release-AAB
-          path: PacePlot-release.aab
+          path: |
+            PacePlot-release.aab
+            PacePlot-wear-release.apk
+            PacePlot-wear-release.aab
 
-      - name: Attach Signed AAB to GitHub Release (android-latest)
+      - name: Attach Signed Phone & Wear OS Artifacts to GitHub Release (android-latest)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view android-latest >/dev/null 2>&1; then
-            gh release upload android-latest PacePlot-release.aab --clobber
+            gh release upload android-latest \
+              PacePlot-release.aab \
+              PacePlot-wear-release.apk \
+              PacePlot-wear-release.aab \
+              --clobber
           else
-            gh release create android-latest PacePlot-release.aab \
-              --title "Pace Plot Android (Latest Beta APK & Play AAB)" \
-              --notes "Includes both direct-install APK and Play Console release-signed AAB." \
+            gh release create android-latest \
+              PacePlot-release.aab \
+              PacePlot-wear-release.apk \
+              PacePlot-wear-release.aab \
+              --title "Pace Plot Android & Wear OS (Latest Release)" \
+              --notes "Includes phone APK/AAB and Galaxy Watch / Pixel Watch Wear OS companion APK/AAB." \
               --prerelease
           fi
 

@@ -23,15 +23,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FitnessCenter
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Map
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -39,7 +35,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -65,8 +60,9 @@ import com.stridecircuit.paceplot.domain.TrainingGoal
 import com.stridecircuit.paceplot.domain.UnitSystem
 import com.stridecircuit.paceplot.domain.WeeklyVolumeSummary
 import com.stridecircuit.paceplot.service.BleHeartRateState
-import com.stridecircuit.paceplot.service.HealthConnectAvailability
+import com.stridecircuit.paceplot.service.WearableBridgeState
 import com.stridecircuit.paceplot.ui.PacePlotUiState
+import com.stridecircuit.paceplot.ui.components.ConnectedWatchesHubCard
 import com.stridecircuit.paceplot.ui.theme.AmberCaution
 import com.stridecircuit.paceplot.ui.theme.CrimsonSos
 import com.stridecircuit.paceplot.ui.theme.EmeraldSafe
@@ -77,12 +73,17 @@ import com.stridecircuit.paceplot.ui.theme.Terracotta
 fun HealthScreen(
     state: PacePlotUiState,
     bleHrState: BleHeartRateState,
+    wearableState: WearableBridgeState,
     activities: List<RunActivityEntity>,
     emergencyContactCount: Int,
     completions: Map<String, Boolean>,
+    onRefreshWatches: () -> Unit,
     onScanBleHr: () -> Unit,
+    onConnectBleDevice: (String) -> Unit,
+    onReconnectLastBle: () -> Unit,
     onDisconnectBleHr: () -> Unit,
     onRequestHealthConnect: () -> Unit,
+    onImportWatchRuns: () -> Unit,
     onSelectGoal: (TrainingGoal) -> Unit,
     onSelectWeek: (Int) -> Unit,
     onToggleWorkout: (goalId: String, weekNum: Int, dayOfWeek: String, completed: Boolean) -> Unit,
@@ -153,7 +154,24 @@ fun HealthScreen(
             }
         }
 
-        // 3. Honest 5-Zone Biometrics & BLE Heart Rate Spectrum Card
+        // 3. Connected Watches Hub (Galaxy Watch, Pixel Watch, Garmin, Health Connect & BLE HR)
+        ConnectedWatchesHubCard(
+            wearableState = wearableState,
+            bleHrState = bleHrState,
+            healthConnectAvailability = state.healthConnectAvailability,
+            healthConnectAuthorized = state.healthConnectAuthorized,
+            healthConnectCanReadRuns = state.healthConnectCanReadRuns,
+            isImportingWatchRuns = state.isImportingWatchRuns,
+            onRefreshWatches = onRefreshWatches,
+            onRequestHealthConnect = onRequestHealthConnect,
+            onImportWatchRuns = onImportWatchRuns,
+            onScanBleHr = onScanBleHr,
+            onConnectBleDevice = onConnectBleDevice,
+            onReconnectLastBle = onReconnectLastBle,
+            onDisconnectBleHr = onDisconnectBleHr
+        )
+
+        // 4. Honest 5-Zone Biometrics & Live Heart Rate Spectrum Card
         Card(
             shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -184,7 +202,7 @@ fun HealthScreen(
                                 text = if (liveBpm != null) {
                                     bleHrState.statusMessage
                                 } else {
-                                    "Pair a Bluetooth LE sensor for live zone coaching"
+                                    "Connect a watch or BLE HR strap above for live zone coaching"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -193,13 +211,23 @@ fun HealthScreen(
                     }
 
                     if (liveBpm != null) {
-                        Text(
-                            text = "$liveBpm bpm",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontFamily = FontFamily.Monospace,
-                            color = CrimsonSos,
-                            fontWeight = FontWeight.ExtraBold
-                        )
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = "$liveBpm bpm",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontFamily = FontFamily.Monospace,
+                                color = CrimsonSos,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            bleHrState.source?.let { src ->
+                                Text(
+                                    text = src,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldSafe,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     } else {
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -277,38 +305,6 @@ fun HealthScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium
                     )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = if (bleHrState.isConnected) onDisconnectBleHr else onScanBleHr,
-                        colors = ButtonDefaults.buttonColors(containerColor = Terracotta),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Bluetooth, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            when {
-                                bleHrState.isConnected -> "Disconnect HR"
-                                bleHrState.isScanning -> "Scanning..."
-                                else -> "Pair BLE HR"
-                            }
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onRequestHealthConnect,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.FitnessCenter, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            when {
-                                state.healthConnectAuthorized -> "HC Synced"
-                                state.healthConnectAvailability == HealthConnectAvailability.AVAILABLE -> "Connect HC"
-                                else -> "HC Status"
-                            }
-                        )
-                    }
                 }
             }
         }

@@ -206,4 +206,135 @@ class PacePlotDomainEnginesTest {
         assertTrue(summary.dailyPoints.last().isToday)
         assertEquals(4.0, summary.dailyPoints.last().miles, 0.01)
     }
+
+    @Test
+    fun watchEcosystemClassifiesHealthConnectPackagesAndBrands() {
+        assertEquals("Galaxy Watch", WatchEcosystem.labelForHealthConnectPackage(WatchEcosystem.PKG_SAMSUNG_HEALTH))
+        assertEquals("Pixel Watch", WatchEcosystem.labelForHealthConnectPackage(WatchEcosystem.PKG_FITBIT))
+        assertEquals("Pixel Watch", WatchEcosystem.labelForHealthConnectPackage(WatchEcosystem.PKG_GOOGLE_FIT))
+        assertEquals("Pixel Watch", WatchEcosystem.labelForHealthConnectPackage(WatchEcosystem.PKG_WEAR_OS))
+        assertEquals("Garmin Watch", WatchEcosystem.labelForHealthConnectPackage(WatchEcosystem.PKG_GARMIN_CONNECT))
+        assertEquals("Connected Watch", WatchEcosystem.labelForHealthConnectPackage("com.other.tracker"))
+
+        assertEquals(WatchBrand.GALAXY_WATCH, WatchEcosystem.inferWearNodeBrand("Galaxy Watch7 (SM-L310)"))
+        assertEquals(WatchBrand.PIXEL_WATCH, WatchEcosystem.inferWearNodeBrand("Pixel Watch 3"))
+        assertEquals(WatchBrand.WEAR_OS, WatchEcosystem.inferWearNodeBrand("Smartwatch"))
+    }
+
+    @Test
+    fun watchEcosystemMatchesBleWatchAndHrSensorNames() {
+        assertTrue(WatchEcosystem.isRecognizedHrOrWatchDevice("Forerunner 265"))
+        assertTrue(WatchEcosystem.isRecognizedHrOrWatchDevice("Fenix 7X"))
+        assertTrue(WatchEcosystem.isRecognizedHrOrWatchDevice("Polar H10 924AB1"))
+        assertTrue(WatchEcosystem.isRecognizedHrOrWatchDevice("COROS PACE 3"))
+        assertTrue(WatchEcosystem.isRecognizedHrOrWatchDevice("Wahoo TICKR X"))
+        assertTrue(WatchEcosystem.isRecognizedHrOrWatchDevice("Galaxy Watch 6"))
+        assertTrue(WatchEcosystem.isRecognizedHrOrWatchDevice("Pixel Watch 2"))
+        assertFalse(WatchEcosystem.isRecognizedHrOrWatchDevice("JBL Flip 6"))
+        assertFalse(WatchEcosystem.isRecognizedHrOrWatchDevice(null))
+
+        assertEquals(WatchBrand.GARMIN, WatchEcosystem.classifyBleDeviceBrand("Forerunner 965"))
+        assertEquals(WatchBrand.GALAXY_WATCH, WatchEcosystem.classifyBleDeviceBrand("Galaxy Watch Ultra"))
+        assertEquals(WatchBrand.PIXEL_WATCH, WatchEcosystem.classifyBleDeviceBrand("Pixel Watch 3"))
+        assertEquals(WatchBrand.HR_SENSOR, WatchEcosystem.classifyBleDeviceBrand("Polar H10"))
+    }
+
+    @Test
+    fun healthConnectRunDeduplicationIsIdempotentByIdAndTimeWindow() {
+        val existing = listOf(
+            RunActivityEntity(
+                id = "hc_session-abc",
+                routeTitle = "Garmin Run",
+                distanceMiles = 3.1,
+                durationSeconds = 1560L,
+                avgPace = "8'23\"",
+                avgHeartRate = 154,
+                calories = 325,
+                completedAtIso = "2026-12-23T14:00:00Z"
+            ),
+            RunActivityEntity(
+                id = "run_local_99",
+                routeTitle = "Morning Loop",
+                distanceMiles = 5.0,
+                durationSeconds = 2500L,
+                avgPace = "8'20\"",
+                avgHeartRate = 149,
+                calories = 520,
+                completedAtIso = "2026-12-22T12:00:00Z"
+            )
+        )
+
+        val sameId = ImportedWatchRun(
+            externalId = "session-abc",
+            sourcePackage = WatchEcosystem.PKG_GARMIN_CONNECT,
+            sourceLabel = "Garmin Watch",
+            title = "Garmin Run",
+            distanceMiles = 3.1,
+            durationSeconds = 1560L,
+            avgPace = "8'23\"",
+            avgHeartRate = 154,
+            calories = 325,
+            completedAtIso = "2026-12-20T10:00:00Z"
+        )
+        val withinWindow = ImportedWatchRun(
+            externalId = "fitbit-dup",
+            sourcePackage = WatchEcosystem.PKG_FITBIT,
+            sourceLabel = "Pixel Watch",
+            title = "Pixel Watch Run",
+            distanceMiles = 5.0,
+            durationSeconds = 2500L,
+            avgPace = "8'20\"",
+            avgHeartRate = 150,
+            calories = 520,
+            completedAtIso = "2026-12-22T12:01:45Z" // +105s (inside ±120s window)
+        )
+        val freshRun = ImportedWatchRun(
+            externalId = "samsung/run:001",
+            sourcePackage = WatchEcosystem.PKG_SAMSUNG_HEALTH,
+            sourceLabel = "Galaxy Watch",
+            title = "Galaxy Watch Run",
+            distanceMiles = 4.2,
+            durationSeconds = 2100L,
+            avgPace = "8'20\"",
+            avgHeartRate = 152,
+            calories = 440,
+            completedAtIso = "2026-12-21T08:00:00Z"
+        )
+        val duplicateInSameBatch = freshRun.copy(
+            externalId = "other-origin-002",
+            completedAtIso = "2026-12-21T08:01:00Z" // +60s of freshRun
+        )
+        val beyondWindow = freshRun.copy(
+            externalId = "evening-shakeout",
+            completedAtIso = "2026-12-21T08:05:00Z" // +300s (outside ±120s window)
+        )
+
+        val filtered = WatchEcosystem.filterNewWatchRuns(
+            incomingRuns = listOf(sameId, withinWindow, freshRun, duplicateInSameBatch, beyondWindow),
+            existingActivities = existing
+        )
+
+        assertEquals(2, filtered.size)
+        assertEquals("hc_samsung_run_001", WatchEcosystem.healthConnectEntityId(filtered[0].externalId))
+        assertEquals("hc_evening-shakeout", WatchEcosystem.healthConnectEntityId(filtered[1].externalId))
+    }
+
+    @Test
+    fun gpxExportIncludesMetadataWaypointsRouteAndTrackForGarminCourses() {
+        val route = SafeRouteCalculator.buildOfflineFallbackLoop(
+            origin = LatLngPoint(41.3857, -81.7058),
+            targetDistanceMiles = 3.1,
+            locationName = "Parma & Park",
+            surfaceStyle = SurfaceStyle.GREENWAYS,
+            targetPaceSeconds = 510
+        )
+        val gpx = GpsMathEngine.exportRouteToGpx(route, "2026-12-24T00:00:00Z")
+        assertTrue(gpx.contains("<metadata>"))
+        assertTrue(gpx.contains("<desc>Parma &amp; Park"))
+        assertTrue(gpx.contains("<wpt lat=\""))
+        assertTrue(gpx.contains("<rte>"))
+        assertTrue(gpx.contains("<rtept lat=\""))
+        assertTrue(gpx.contains("<trk>"))
+        assertTrue(gpx.contains("<trkpt lat=\""))
+    }
 }

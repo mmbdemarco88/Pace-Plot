@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.BottomSheetScaffold
@@ -140,6 +141,7 @@ fun PlannerScreen(
     onUndoWaypoint: () -> Unit,
     onClearWaypoints: () -> Unit,
     onSaveRoute: () -> Unit,
+    onOpenSendToWatch: () -> Unit,
     onExportGpx: () -> Unit,
     onStartNav: (simulate: Boolean) -> Unit,
     onPauseResume: () -> Unit,
@@ -448,6 +450,10 @@ fun PlannerScreen(
                 onSaveRoute = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onSaveRoute()
+                },
+                onOpenSendToWatch = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onOpenSendToWatch()
                 },
                 onExportGpx = onExportGpx,
                 onStartNav = onStartNav
@@ -972,6 +978,7 @@ private fun RoutePlannerSheetContent(
     onSelectRouteOption: (Int) -> Unit,
     onRegenerateAiRoutes: () -> Unit,
     onSaveRoute: () -> Unit,
+    onOpenSendToWatch: () -> Unit,
     onExportGpx: () -> Unit,
     onStartNav: (simulate: Boolean) -> Unit
 ) {
@@ -1118,9 +1125,9 @@ private fun RoutePlannerSheetContent(
             }
         }
 
-        // Primary Start Voice Nav CTA + Compact Sim / Save / GPX Actions (Placed high for instant thumb reach!)
+        // Primary Start Voice Nav CTA + Compact Sim / Save / Watch / GPX Actions (Placed high for instant thumb reach!)
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
@@ -1130,19 +1137,20 @@ private fun RoutePlannerSheetContent(
                 enabled = route != null,
                 colors = ButtonDefaults.buttonColors(containerColor = Terracotta),
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp),
                 modifier = Modifier
-                    .weight(1.6f)
+                    .weight(1.5f)
                     .height(50.dp)
             ) {
-                Icon(Icons.AutoMirrored.Filled.DirectionsRun, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Start Voice Nav", fontWeight = FontWeight.Bold)
+                Icon(Icons.AutoMirrored.Filled.DirectionsRun, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Start Voice Nav", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             OutlinedButton(
                 onClick = { onStartNav(true) },
                 enabled = route != null,
                 shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp),
                 modifier = Modifier.height(50.dp)
             ) {
                 Text("Sim", maxLines = 1)
@@ -1151,16 +1159,31 @@ private fun RoutePlannerSheetContent(
                 onClick = onSaveRoute,
                 enabled = route != null,
                 shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp),
+                contentPadding = PaddingValues(horizontal = 9.dp),
                 modifier = Modifier.height(50.dp)
             ) {
                 Icon(Icons.Default.BookmarkAdd, contentDescription = "Save Route", modifier = Modifier.size(18.dp))
             }
             OutlinedButton(
+                onClick = onOpenSendToWatch,
+                enabled = route != null,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, EmeraldSafe.copy(alpha = 0.55f)),
+                contentPadding = PaddingValues(horizontal = 9.dp),
+                modifier = Modifier.height(50.dp)
+            ) {
+                Icon(
+                    Icons.Default.Watch,
+                    contentDescription = "Send to Watch",
+                    tint = EmeraldSafe,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            OutlinedButton(
                 onClick = onExportGpx,
                 enabled = route != null,
                 shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp),
+                contentPadding = PaddingValues(horizontal = 9.dp),
                 modifier = Modifier.height(50.dp)
             ) {
                 Icon(Icons.Default.Share, contentDescription = "Export GPX", modifier = Modifier.size(18.dp))

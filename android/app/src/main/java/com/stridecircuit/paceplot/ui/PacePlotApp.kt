@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -37,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.stridecircuit.paceplot.ui.components.SendToWatchModalSheet
 import com.stridecircuit.paceplot.ui.screens.HealthScreen
 import com.stridecircuit.paceplot.ui.screens.PlannerScreen
 import com.stridecircuit.paceplot.ui.screens.RacesSavedScreen
@@ -52,12 +54,14 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
     val telemetry by vm.telemetry.collectAsStateWithLifecycle()
     val beaconState by vm.beaconState.collectAsStateWithLifecycle()
     val bleHrState by vm.bleHrState.collectAsStateWithLifecycle()
+    val wearableState by vm.wearableState.collectAsStateWithLifecycle()
     val savedRoutes by vm.savedRoutes.collectAsStateWithLifecycle()
     val contacts by vm.emergencyContacts.collectAsStateWithLifecycle()
     val activities by vm.runActivities.collectAsStateWithLifecycle()
     val completions by vm.trainingCompletions.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showSendToWatchSheet by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val runtimePermissionLauncher = rememberLauncherForActivityResult(
@@ -80,7 +84,9 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
 
     val healthConnectLauncher = rememberLauncherForActivityResult(
         contract = PermissionController.createRequestPermissionResultContract()
-    ) { _ -> }
+    ) { _ ->
+        vm.onHealthConnectPermissionsResult()
+    }
 
     LaunchedEffect(telemetry.isNavigating) {
         if (telemetry.isNavigating) {
@@ -93,6 +99,32 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
             snackbarHostState.showSnackbar(msg)
             vm.dismissBanner()
         }
+    }
+
+    val activeRoute = uiState.activeRoute
+    if (showSendToWatchSheet && activeRoute != null) {
+        SendToWatchModalSheet(
+            route = activeRoute,
+            unitSystem = uiState.unitSystem,
+            wearableState = wearableState,
+            onSendToWearOs = {
+                vm.sendActiveRouteToWearOs()
+                showSendToWatchSheet = false
+            },
+            onSendToGarmin = {
+                showSendToWatchSheet = false
+                vm.createGarminCourseIntent()?.let { intent ->
+                    runCatching { context.startActivity(intent) }
+                }
+            },
+            onSendToSamsungOrOther = {
+                showSendToWatchSheet = false
+                vm.createSamsungHealthGpxIntent()?.let { intent ->
+                    runCatching { context.startActivity(intent) }
+                }
+            },
+            onDismiss = { showSendToWatchSheet = false }
+        )
     }
 
     val tabs = listOf(
@@ -162,9 +194,15 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                     onUndoWaypoint = vm::undoLastWaypoint,
                     onClearWaypoints = vm::clearWaypoints,
                     onSaveRoute = vm::saveCurrentRoute,
+                    onOpenSendToWatch = {
+                        vm.refreshWatchEcosystem()
+                        if (uiState.activeRoute != null) {
+                            showSendToWatchSheet = true
+                        }
+                    },
                     onExportGpx = {
                         vm.createGpxShareIntent()?.let { intent ->
-                            context.startActivity(Intent.createChooser(intent, "Export GPX Route"))
+                            context.startActivity(intent)
                         }
                     },
                     onStartNav = { simulate ->
@@ -218,9 +256,11 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                 2 -> HealthScreen(
                     state = uiState,
                     bleHrState = bleHrState,
+                    wearableState = wearableState,
                     activities = activities,
                     emergencyContactCount = contacts.size,
                     completions = completions,
+                    onRefreshWatches = vm::refreshWatchEcosystem,
                     onScanBleHr = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             blePermissionLauncher.launch(
@@ -233,10 +273,19 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                             vm.bleHeartRateManager.startScan()
                         }
                     },
+                    onConnectBleDevice = { address ->
+                        vm.bleHeartRateManager.connectToDevice(address)
+                    },
+                    onReconnectLastBle = {
+                        if (!vm.bleHeartRateManager.reconnectLastDevice()) {
+                            vm.bleHeartRateManager.startScan()
+                        }
+                    },
                     onDisconnectBleHr = { vm.bleHeartRateManager.disconnect() },
                     onRequestHealthConnect = {
                         healthConnectLauncher.launch(vm.healthConnectManager.requiredPermissions)
                     },
+                    onImportWatchRuns = { vm.importRunsFromHealthConnect() },
                     onSelectGoal = vm::selectTrainingGoal,
                     onSelectWeek = vm::selectTrainingWeek,
                     onToggleWorkout = vm::toggleTrainingWorkout,

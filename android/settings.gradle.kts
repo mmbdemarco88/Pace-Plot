@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PacePlot"
-include(":app")
+include(":app", ":wear")

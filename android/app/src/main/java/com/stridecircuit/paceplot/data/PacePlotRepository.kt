@@ -249,6 +249,43 @@ class PacePlotRepository(
         return finalEntity
     }
 
+    /**
+     * Imports running workouts read from Health Connect (Samsung Health, Fitbit/Google Fit,
+     * Garmin Connect) into Room and Firestore. Deduplicates both by deterministic ID
+     * (`hc_<externalId>`) and by a ±120-second window around `completedAtIso`.
+     * Returns the count of newly imported runs.
+     */
+    suspend fun importWatchRuns(runs: List<com.stridecircuit.paceplot.domain.ImportedWatchRun>): Int {
+        if (runs.isEmpty()) return 0
+        val existing = db.runActivityDao().getAllSnapshot()
+        val toImport = com.stridecircuit.paceplot.domain.WatchEcosystem.filterNewWatchRuns(runs, existing)
+        if (toImport.isEmpty()) return 0
+
+        val newEntities = toImport.map { run ->
+            RunActivityEntity(
+                id = com.stridecircuit.paceplot.domain.WatchEcosystem.healthConnectEntityId(run.externalId),
+                routeTitle = run.title.take(150),
+                distanceMiles = run.distanceMiles,
+                durationSeconds = run.durationSeconds,
+                avgPace = run.avgPace.take(20),
+                avgHeartRate = run.avgHeartRate,
+                calories = run.calories,
+                completedAtIso = run.completedAtIso,
+                syncedToCloud = false
+            )
+        }
+        db.runActivityDao().upsertAll(newEntities)
+
+        if (firebaseSync.isCloudConnected()) {
+            for (entity in newEntities) {
+                if (firebaseSync.syncRunActivity(entity)) {
+                    db.runActivityDao().upsert(entity.copy(syncedToCloud = true))
+                }
+            }
+        }
+        return newEntities.size
+    }
+
     suspend fun toggleTrainingWorkout(workoutKey: String, completed: Boolean) {
         db.trainingCompletionDao().upsert(TrainingCompletionEntity(workoutKey, completed))
     }

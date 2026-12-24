@@ -119,8 +119,9 @@ dependencies {
     // MapLibre Native SDK (OpenStreetMap vector tiles, $0/mo)
     implementation(libs.maplibre.android)
 
-    // Location & Health Connect
+    // Location, Wear OS Data Layer & Health Connect
     implementation(libs.play.services.location)
+    implementation(libs.play.services.wearable)
     implementation(libs.androidx.health.connect)
 
     // Android Credential Manager + Google Sign-In
