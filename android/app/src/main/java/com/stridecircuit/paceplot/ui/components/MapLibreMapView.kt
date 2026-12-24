@@ -33,6 +33,8 @@ import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 
 private const val STYLE_OPENFREEMAP_LIBERTY = "https://tiles.openfreemap.org/styles/liberty"
+private const val STYLE_OPENFREEMAP_DARK = "https://tiles.openfreemap.org/styles/dark"
+
 private const val PREVIEW_ROUTES_SOURCE_ID = "paceplot-preview-routes-source"
 private const val PREVIEW_ROUTES_LAYER_ID = "paceplot-preview-routes-layer"
 private const val ROUTE_SOURCE_ID = "paceplot-route-source"
@@ -51,9 +53,9 @@ private const val RUNNER_HALO_LAYER_ID = "paceplot-runner-halo"
 private const val RUNNER_LAYER_ID = "paceplot-runner-circle"
 
 /**
- * Interactive MapLibre Native vector map rendering OpenStreetMap tiles ($0/mo, zero API key),
- * alternate AI loop previews, crisp white-cased Terracotta active route, live Emerald GPS
- * completed breadcrumb trail, numbered Amber editable waypoint pins, and Start/Live Runner puck.
+ * Full-bleed MapLibre Native vector map with adaptive Day (Liberty) & Night (Dark) vector styles,
+ * bottom-sheet-aware camera padding, alternate AI loop previews, white/obsidian-cased Terracotta
+ * active route, live Emerald GPS completed breadcrumb trail, and numbered Amber waypoint pins.
  */
 @Composable
 fun MapLibreMapView(
@@ -63,6 +65,8 @@ fun MapLibreMapView(
     breadcrumbPath: List<LatLngPoint> = emptyList(),
     runnerPoint: LatLngPoint?,
     customWaypoints: List<LatLngPoint> = emptyList(),
+    isDarkMap: Boolean = false,
+    bottomPaddingPx: Int = 220,
     isEditRouteMode: Boolean = false,
     onMapTap: (LatLngPoint) -> Unit = {},
     modifier: Modifier = Modifier
@@ -71,8 +75,10 @@ fun MapLibreMapView(
     val lifecycleOwner = LocalLifecycleOwner.current
     val mapView = remember { MapView(context) }
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
-    var styleReady by remember { mutableStateOf(false) }
+    var styleReadyVersion by remember { mutableStateOf(0) }
+    var loadedStyleUri by remember { mutableStateOf("") }
 
+    val targetStyleUri = if (isDarkMap) STYLE_OPENFREEMAP_DARK else STYLE_OPENFREEMAP_LIBERTY
     val latestEditMode by rememberUpdatedState(isEditRouteMode)
     val latestOnMapTap by rememberUpdatedState(onMapTap)
 
@@ -94,20 +100,32 @@ fun MapLibreMapView(
         }
     }
 
+    // Switch Day / Night vector tile style smoothly whenever targetStyleUri changes
+    LaunchedEffect(mapLibreMap, targetStyleUri) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (loadedStyleUri == targetStyleUri) return@LaunchedEffect
+        loadedStyleUri = targetStyleUri
+        map.setStyle(Style.Builder().fromUri(targetStyleUri)) { style ->
+            initOverlayLayers(style, isDarkMap)
+            styleReadyVersion++
+        }
+    }
+
     LaunchedEffect(
         mapLibreMap,
-        styleReady,
+        styleReadyVersion,
         routePath,
         alternatePaths,
         breadcrumbPath,
         runnerPoint,
         center,
         customWaypoints,
-        isEditRouteMode
+        isEditRouteMode,
+        bottomPaddingPx
     ) {
         val map = mapLibreMap ?: return@LaunchedEffect
         val style = map.style ?: return@LaunchedEffect
-        if (!styleReady) return@LaunchedEffect
+        if (styleReadyVersion == 0) return@LaunchedEffect
 
         updatePreviewRoutesOverlay(style, if (isEditRouteMode) emptyList() else alternatePaths)
         updateLineSource(style, ROUTE_SOURCE_ID, routePath)
@@ -115,15 +133,33 @@ fun MapLibreMapView(
         updateWaypointsOverlay(style, customWaypoints)
         updateRunnerPuck(style, runnerPoint ?: routePath.firstOrNull() ?: center)
 
+        val topPad = 170
+        val sidePad = 84
+        val botPad = if (isEditRouteMode) 190 else bottomPaddingPx.coerceAtLeast(120)
+
         if (runnerPoint != null) {
             map.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(LatLng(runnerPoint.lat, runnerPoint.lng), 15.8)
+                CameraUpdateFactory.newLatLngPadding(
+                    LatLng(runnerPoint.lat, runnerPoint.lng),
+                    0.0,
+                    topPad.toDouble(),
+                    0.0,
+                    botPad.toDouble()
+                )
             )
         } else if (!isEditRouteMode && routePath.size >= 2) {
             val boundsBuilder = LatLngBounds.Builder()
             routePath.forEach { boundsBuilder.include(LatLng(it.lat, it.lng)) }
             try {
-                map.animateCamera(CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), 110))
+                map.animateCamera(
+                    CameraUpdateFactory.newLatLngBounds(
+                        boundsBuilder.build(),
+                        sidePad,
+                        topPad,
+                        sidePad,
+                        botPad
+                    )
+                )
             } catch (_: Exception) {
                 map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(center.lat, center.lng), 14.0))
             }
@@ -137,7 +173,9 @@ fun MapLibreMapView(
             mapView.apply {
                 getMapAsync { map ->
                     mapLibreMap = map
-                    map.uiSettings.isCompassEnabled = true
+                    map.uiSettings.isCompassEnabled = false
+                    map.uiSettings.isAttributionEnabled = false
+                    map.uiSettings.isLogoEnabled = false
                     map.uiSettings.isRotateGesturesEnabled = true
                     map.uiSettings.isTiltGesturesEnabled = false
                     map.addOnMapClickListener { latLng ->
@@ -148,10 +186,6 @@ fun MapLibreMapView(
                             false
                         }
                     }
-                    map.setStyle(Style.Builder().fromUri(STYLE_OPENFREEMAP_LIBERTY)) { style ->
-                        initOverlayLayers(style)
-                        styleReady = true
-                    }
                 }
             }
         },
@@ -159,16 +193,19 @@ fun MapLibreMapView(
     )
 }
 
-private fun initOverlayLayers(style: Style) {
-    // 1. Alternate AI route previews (subtle dashed slate)
+private fun initOverlayLayers(style: Style, isDarkMap: Boolean) {
+    val casingColor = if (isDarkMap) "#0B0C0E" else "#FFFFFF"
+    val previewColor = if (isDarkMap) "#94A3B8" else "#64748B"
+
+    // 1. Alternate AI route previews
     if (style.getSource(PREVIEW_ROUTES_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(PREVIEW_ROUTES_SOURCE_ID))
     }
     if (style.getLayer(PREVIEW_ROUTES_LAYER_ID) == null) {
         style.addLayer(
             LineLayer(PREVIEW_ROUTES_LAYER_ID, PREVIEW_ROUTES_SOURCE_ID).withProperties(
-                PropertyFactory.lineColor("#64748B"),
-                PropertyFactory.lineOpacity(0.42f),
+                PropertyFactory.lineColor(previewColor),
+                PropertyFactory.lineOpacity(if (isDarkMap) 0.50f else 0.42f),
                 PropertyFactory.lineWidth(3.5f),
                 PropertyFactory.lineDasharray(arrayOf(2.0f, 1.5f)),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -177,16 +214,16 @@ private fun initOverlayLayers(style: Style) {
         )
     }
 
-    // 2. Active selected route: soft halo + crisp white casing + vibrant Terracotta core
+    // 2. Active selected route: luminous glow + contrast casing + vibrant Terracotta core
     if (style.getSource(ROUTE_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(ROUTE_SOURCE_ID))
     }
     if (style.getLayer(ROUTE_GLOW_LAYER_ID) == null) {
         style.addLayer(
             LineLayer(ROUTE_GLOW_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
-                PropertyFactory.lineColor("#E15A2B"),
-                PropertyFactory.lineOpacity(0.22f),
-                PropertyFactory.lineWidth(15f),
+                PropertyFactory.lineColor("#FF6B35"),
+                PropertyFactory.lineOpacity(if (isDarkMap) 0.34f else 0.22f),
+                PropertyFactory.lineWidth(16f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
@@ -195,9 +232,9 @@ private fun initOverlayLayers(style: Style) {
     if (style.getLayer(ROUTE_CASING_LAYER_ID) == null) {
         style.addLayer(
             LineLayer(ROUTE_CASING_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
-                PropertyFactory.lineColor("#FFFFFF"),
+                PropertyFactory.lineColor(casingColor),
                 PropertyFactory.lineOpacity(0.92f),
-                PropertyFactory.lineWidth(7.5f),
+                PropertyFactory.lineWidth(7.6f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
@@ -207,7 +244,7 @@ private fun initOverlayLayers(style: Style) {
         style.addLayer(
             LineLayer(ROUTE_CORE_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor("#E15A2B"),
-                PropertyFactory.lineWidth(4.8f),
+                PropertyFactory.lineWidth(5.0f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
@@ -221,9 +258,9 @@ private fun initOverlayLayers(style: Style) {
     if (style.getLayer(BREADCRUMB_CASING_LAYER_ID) == null) {
         style.addLayer(
             LineLayer(BREADCRUMB_CASING_LAYER_ID, BREADCRUMB_SOURCE_ID).withProperties(
-                PropertyFactory.lineColor("#FFFFFF"),
+                PropertyFactory.lineColor(casingColor),
                 PropertyFactory.lineOpacity(0.95f),
-                PropertyFactory.lineWidth(8.0f),
+                PropertyFactory.lineWidth(8.2f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
@@ -233,14 +270,14 @@ private fun initOverlayLayers(style: Style) {
         style.addLayer(
             LineLayer(BREADCRUMB_CORE_LAYER_ID, BREADCRUMB_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor("#10B981"),
-                PropertyFactory.lineWidth(5.2f),
+                PropertyFactory.lineWidth(5.4f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
         )
     }
 
-    // 4. Numbered custom Reshape waypoints (glow halo + solid amber circle + white number)
+    // 4. Numbered custom Reshape waypoints
     if (style.getSource(WAYPOINTS_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(WAYPOINTS_SOURCE_ID))
     }
@@ -248,7 +285,7 @@ private fun initOverlayLayers(style: Style) {
         style.addLayer(
             CircleLayer(WAYPOINTS_HALO_LAYER_ID, WAYPOINTS_SOURCE_ID).withProperties(
                 PropertyFactory.circleColor("#F59E0B"),
-                PropertyFactory.circleOpacity(0.26f),
+                PropertyFactory.circleOpacity(0.30f),
                 PropertyFactory.circleRadius(18f)
             )
         )
@@ -275,7 +312,7 @@ private fun initOverlayLayers(style: Style) {
         )
     }
 
-    // 5. Start / Live Runner GPS Puck (soft emerald pulse halo + solid emerald pin)
+    // 5. Start / Live Runner GPS Puck
     if (style.getSource(RUNNER_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(RUNNER_SOURCE_ID))
     }
@@ -283,8 +320,8 @@ private fun initOverlayLayers(style: Style) {
         style.addLayer(
             CircleLayer(RUNNER_HALO_LAYER_ID, RUNNER_SOURCE_ID).withProperties(
                 PropertyFactory.circleColor("#10B981"),
-                PropertyFactory.circleOpacity(0.24f),
-                PropertyFactory.circleRadius(16f)
+                PropertyFactory.circleOpacity(0.28f),
+                PropertyFactory.circleRadius(17f)
             )
         )
     }

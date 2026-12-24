@@ -2,11 +2,14 @@ package com.stridecircuit.paceplot.domain
 
 import com.stridecircuit.paceplot.data.local.RunActivityEntity
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.TextStyle
+import java.util.Locale
 
 /**
- * Evaluates runner achievement badges from local/synced run history and SafeGuard setup,
- * matching Pace Plot's web badges system (`src/badges.js`).
+ * Evaluates runner achievement badges and 7-day volume/streak analytics from local/synced
+ * run history and SafeGuard setup, matching Pace Plot's web badges system (`src/badges.js`).
  */
 object RunnerBadgesEngine {
 
@@ -98,6 +101,58 @@ object RunnerBadgesEngine {
             .toSet()
         return evaluateBadges(updatedActivities, emergencyContactCount, zoneId)
             .filter { it.unlocked && it.id !in beforeUnlocked }
+    }
+
+    /**
+     * Computes a rolling 7-day daily mileage chart, 7-day run count, and active daily run streak.
+     */
+    fun computeSevenDaySummary(
+        activities: List<RunActivityEntity>,
+        today: LocalDate = LocalDate.now(),
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): WeeklyVolumeSummary {
+        val datedRuns = activities.mapNotNull { entity ->
+            parseLocalDate(entity.completedAtIso, zoneId)?.let { date -> date to entity.distanceMiles }
+        }
+        val milesByDate = datedRuns.groupBy({ it.first }, { it.second })
+            .mapValues { (_, list) -> list.sum() }
+
+        val startDay = today.minusDays(6)
+        val points = (0L..6L).map { offset ->
+            val date = startDay.plusDays(offset)
+            val shortDay = date.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.US)
+            DailyVolumePoint(
+                dayLabel = shortDay,
+                miles = milesByDate[date] ?: 0.0,
+                isToday = date == today
+            )
+        }
+
+        val total7dMiles = points.sumOf { it.miles }
+        val runsIn7d = datedRuns.count { (date, _) -> !date.isBefore(startDay) && !date.isAfter(today) }
+
+        val activeDates = milesByDate.filterValues { it > 0.0 }.keys
+        var streak = 0
+        var cursor = if (today in activeDates) today else today.minusDays(1)
+        while (cursor in activeDates) {
+            streak++
+            cursor = cursor.minusDays(1)
+        }
+
+        return WeeklyVolumeSummary(
+            dailyPoints = points,
+            totalMiles = total7dMiles,
+            runCountLast7Days = runsIn7d,
+            activeStreakDays = streak
+        )
+    }
+
+    private fun parseLocalDate(iso: String, zoneId: ZoneId): LocalDate? {
+        return try {
+            Instant.parse(iso).atZone(zoneId).toLocalDate()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun parseLocalHour(iso: String, zoneId: ZoneId): Int {

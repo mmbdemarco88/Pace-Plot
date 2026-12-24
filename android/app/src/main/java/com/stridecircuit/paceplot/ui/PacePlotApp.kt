@@ -5,6 +5,11 @@ import android.content.Intent
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -77,6 +82,12 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
         contract = PermissionController.createRequestPermissionResultContract()
     ) { _ -> }
 
+    LaunchedEffect(telemetry.isNavigating) {
+        if (telemetry.isNavigating) {
+            selectedTab = 0
+        }
+    }
+
     LaunchedEffect(uiState.statusBanner) {
         uiState.statusBanner?.let { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -94,14 +105,20 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            NavigationBar {
-                tabs.forEachIndexed { idx, tab ->
-                    NavigationBarItem(
-                        selected = selectedTab == idx,
-                        onClick = { selectedTab = idx },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) }
-                    )
+            AnimatedVisibility(
+                visible = !telemetry.isNavigating,
+                enter = slideInVertically { it } + fadeIn(),
+                exit = slideOutVertically { it } + fadeOut()
+            ) {
+                NavigationBar {
+                    tabs.forEachIndexed { idx, tab ->
+                        NavigationBarItem(
+                            selected = selectedTab == idx,
+                            onClick = { selectedTab = idx },
+                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            label = { Text(tab.label) }
+                        )
+                    }
                 }
             }
         }
@@ -115,6 +132,7 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                 0 -> PlannerScreen(
                     state = uiState,
                     telemetry = telemetry,
+                    beaconState = beaconState,
                     liveHrBpm = bleHrState.liveBpm,
                     onSearchQueryChange = vm::updateSearchQuery,
                     onSelectPlace = vm::selectGeocodedPlace,
@@ -127,9 +145,12 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                         )
                     },
                     onToggleUnitSystem = vm::toggleUnitSystem,
+                    onCycleMapTheme = vm::cycleMapThemePreference,
                     onGoalModeChange = vm::setLoopGoalMode,
+                    onApplyDistancePreset = vm::applyDistancePreset,
                     onDistanceChange = vm::updateTargetDistance,
                     onDistanceChangeFinished = vm::generateRoute,
+                    onApplyDurationPreset = vm::applyDurationPreset,
                     onDurationChange = vm::updateTargetDurationMinutes,
                     onDurationChangeFinished = vm::generateRoute,
                     onPaceChange = vm::updateTargetPace,
@@ -163,10 +184,13 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                     onPauseResume = vm::pauseOrResumeNavigation,
                     onToggleMute = vm::toggleVoiceMute,
                     onStopRun = vm::stopAndSaveRun,
+                    onToggleSafeGuardFromCockpit = {
+                        vm.toggleSafeGuardBeacon(!beaconState.isBeaconActive)
+                    },
                     onDismissRunSummary = vm::dismissCompletedRunSummary,
                     onShareRunSummary = { summary ->
                         val intent = vm.createRunSummaryShareIntent(summary)
-                        context.startActivity(Intent.createChooser(intent, "Share Run Summary"))
+                        context.startActivity(Intent.createChooser(intent, "Share Run Story Card"))
                     }
                 )
 
@@ -215,7 +239,11 @@ fun PacePlotApp(vm: PacePlotViewModel = viewModel()) {
                     },
                     onSelectGoal = vm::selectTrainingGoal,
                     onSelectWeek = vm::selectTrainingWeek,
-                    onToggleWorkout = vm::toggleTrainingWorkout
+                    onToggleWorkout = vm::toggleTrainingWorkout,
+                    onMapWorkout = { day ->
+                        vm.planFromTrainingWorkout(day)
+                        selectedTab = 0
+                    }
                 )
 
                 3 -> RacesSavedScreen(

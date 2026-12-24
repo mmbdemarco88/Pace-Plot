@@ -182,4 +182,28 @@ class PacePlotDomainEnginesTest {
         val rScaled = GpsMathEngine.haversineDistanceMeters(origin, scaledDown[1])
         assertTrue("Expected scaled radius ($rScaled) < base radius ($rBase)", rScaled < rBase * 0.75)
     }
+
+    @Test
+    fun sevenDayVolumeSummaryCalculatesRollingMileageAndActiveStreak() {
+        val refToday = java.time.LocalDate.of(2026, 12, 23)
+        val runs = listOf(
+            RunActivityEntity("r1", "Today Tempo", 4.0, 1900L, "7'55\"", 162, 410, "2026-12-23T13:00:00Z"),
+            RunActivityEntity("r2", "Yesterday Easy", 3.1, 1600L, "8'36\"", 146, 320, "2026-12-22T12:00:00Z"),
+            RunActivityEntity("r3", "Two Days Ago", 5.0, 2500L, "8'20\"", 152, 515, "2026-12-21T14:00:00Z"),
+            RunActivityEntity("r4", "Old Run 10d Ago", 6.2, 3100L, "8'20\"", 155, 640, "2026-12-13T14:00:00Z")
+        )
+
+        val summary = RunnerBadgesEngine.computeSevenDaySummary(
+            activities = runs,
+            today = refToday,
+            zoneId = ZoneOffset.UTC
+        )
+
+        assertEquals(7, summary.dailyPoints.size)
+        assertEquals(12.1, summary.totalMiles, 0.01)
+        assertEquals(3, summary.runCountLast7Days)
+        assertEquals(3, summary.activeStreakDays)
+        assertTrue(summary.dailyPoints.last().isToday)
+        assertEquals(4.0, summary.dailyPoints.last().miles, 0.01)
+    }
 }

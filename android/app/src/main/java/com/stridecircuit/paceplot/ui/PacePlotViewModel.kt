@@ -19,6 +19,7 @@ import com.stridecircuit.paceplot.domain.GeocodedPlace
 import com.stridecircuit.paceplot.domain.GpsMathEngine
 import com.stridecircuit.paceplot.domain.LatLngPoint
 import com.stridecircuit.paceplot.domain.LoopGoalMode
+import com.stridecircuit.paceplot.domain.MapThemePreference
 import com.stridecircuit.paceplot.domain.PlannedRoute
 import com.stridecircuit.paceplot.domain.RaceEvent
 import com.stridecircuit.paceplot.domain.RunTelemetry
@@ -26,6 +27,7 @@ import com.stridecircuit.paceplot.domain.RunnerBadgesEngine
 import com.stridecircuit.paceplot.domain.SafeRouteCalculator
 import com.stridecircuit.paceplot.domain.SubscriptionStatus
 import com.stridecircuit.paceplot.domain.SurfaceStyle
+import com.stridecircuit.paceplot.domain.TrainingDay
 import com.stridecircuit.paceplot.domain.TrainingGoal
 import com.stridecircuit.paceplot.domain.TrainingPlan
 import com.stridecircuit.paceplot.domain.TrainingPlanGenerator
@@ -39,6 +41,7 @@ import com.stridecircuit.paceplot.service.HealthConnectManager
 import com.stridecircuit.paceplot.service.NavigationService
 import com.stridecircuit.paceplot.service.SafeGuardMonitor
 import com.stridecircuit.paceplot.service.VoiceGuidanceEngine
+import com.stridecircuit.paceplot.ui.components.RunShareCardRenderer
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,9 +57,10 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 data class PacePlotUiState(
-    val origin: LatLngPoint = LatLngPoint(41.3857, -81.7058), // Parma / Cleveland metro default
+    val origin: LatLngPoint = LatLngPoint(41.3857, -81.7058), // Default fallback before first GPS fix
     val locationName: String = "Parma Park Greenway",
     val unitSystem: UnitSystem = UnitSystem.IMPERIAL,
+    val mapThemePreference: MapThemePreference = MapThemePreference.AUTO,
     val loopGoalMode: LoopGoalMode = LoopGoalMode.DISTANCE,
     val targetDistanceMiles: Double = 3.1,
     val targetDurationMinutes: Int = 30,
@@ -130,7 +134,10 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     )
 
     private val _uiState = MutableStateFlow(
-        PacePlotUiState(unitSystem = loadStoredUnitSystem())
+        PacePlotUiState(
+            unitSystem = loadStoredUnitSystem(),
+            mapThemePreference = loadStoredMapTheme()
+        )
     )
     val uiState: StateFlow<PacePlotUiState> = _uiState.asStateFlow()
 
@@ -164,8 +171,12 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     init {
         NavigationService.activeUnitSystem = _uiState.value.unitSystem
         refreshEnvironmentStatus()
-        generateRoute()
-        refreshWeather()
+        if (currentLocationProvider.hasLocationPermission()) {
+            useMyLocation()
+        } else {
+            generateRoute()
+            refreshWeather()
+        }
         observeTelemetryAndReroutes()
         observeAuthForTwoWayCloudSync()
     }
@@ -173,6 +184,21 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     private fun loadStoredUnitSystem(): UnitSystem {
         val raw = prefs.getString(KEY_UNIT_SYSTEM, UnitSystem.IMPERIAL.name)
         return UnitSystem.entries.firstOrNull { it.name == raw } ?: UnitSystem.IMPERIAL
+    }
+
+    private fun loadStoredMapTheme(): MapThemePreference {
+        val raw = prefs.getString(KEY_MAP_THEME, MapThemePreference.AUTO.name)
+        return MapThemePreference.entries.firstOrNull { it.name == raw } ?: MapThemePreference.AUTO
+    }
+
+    fun cycleMapThemePreference() {
+        val next = when (_uiState.value.mapThemePreference) {
+            MapThemePreference.AUTO -> MapThemePreference.DARK
+            MapThemePreference.DARK -> MapThemePreference.LIGHT
+            MapThemePreference.LIGHT -> MapThemePreference.AUTO
+        }
+        prefs.edit().putString(KEY_MAP_THEME, next.name).apply()
+        _uiState.update { it.copy(mapThemePreference = next) }
     }
 
     fun toggleUnitSystem() {
@@ -633,6 +659,11 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                     distanceMiles = current.distanceMiles,
                     caloriesKcal = calories.toDouble()
                 )
+                val trace = if (current.breadcrumbs.size >= 2) {
+                    current.breadcrumbs
+                } else {
+                    route?.path.orEmpty()
+                }
                 _uiState.update {
                     it.copy(
                         completedRunSummary = CompletedRunSummary(
@@ -644,7 +675,8 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
                             avgHeartRate = avgHr,
                             calories = calories,
                             newlyUnlockedBadges = newBadges,
-                            completedAtIso = savedEntity.completedAtIso
+                            completedAtIso = savedEntity.completedAtIso,
+                            tracePath = trace
                         )
                     )
                 }
@@ -657,22 +689,60 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun createRunSummaryShareIntent(summary: CompletedRunSummary): Intent {
-        val unit = _uiState.value.unitSystem
-        val dist = unit.formatDistance(summary.distanceMiles)
-        val pace = unit.formatPaceFromSecondsPerMile(summary.avgPaceSecondsPerMile) + unit.paceUnit
-        val duration = GpsMathEngine.formatElapsedTime(summary.durationSeconds)
-        val badgeLine = if (summary.newlyUnlockedBadges.isNotEmpty()) {
-            "\nUnlocked: " + summary.newlyUnlockedBadges.joinToString(", ") { it.title }
-        } else {
-            ""
+        return RunShareCardRenderer.createShareIntent(
+            context = app,
+            summary = summary,
+            unitSystem = _uiState.value.unitSystem
+        )
+    }
+
+    fun applyDistancePreset(miles: Double) {
+        _uiState.update {
+            it.copy(
+                loopGoalMode = LoopGoalMode.DISTANCE,
+                targetDistanceMiles = miles.coerceIn(0.5, 26.2),
+                customWaypoints = emptyList()
+            )
         }
-        val text = "Just finished ${summary.routeTitle} on Pace Plot!\n" +
-            "$dist • $duration • $pace • ${summary.calories} kcal$badgeLine\n" +
-            "https://stridecircuit.com"
-        return Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, text)
+        generateRoute()
+    }
+
+    fun applyDurationPreset(minutes: Int) {
+        val clamped = minutes.coerceIn(10, 120)
+        _uiState.update { state ->
+            val miles = SafeRouteCalculator.distanceMilesForDuration(clamped, state.targetPaceSeconds)
+            state.copy(
+                loopGoalMode = LoopGoalMode.TIME,
+                targetDurationMinutes = clamped,
+                targetDistanceMiles = miles,
+                customWaypoints = emptyList()
+            )
         }
+        generateRoute()
+    }
+
+    fun planFromTrainingWorkout(day: TrainingDay) {
+        val parsedPaceSec = parseWorkoutPaceSeconds(day.targetPace) ?: _uiState.value.targetPaceSeconds
+        _uiState.update {
+            it.copy(
+                loopGoalMode = LoopGoalMode.DISTANCE,
+                targetDistanceMiles = day.distanceMiles.coerceIn(0.5, 26.2),
+                targetPaceSeconds = parsedPaceSec,
+                customWaypoints = emptyList(),
+                isEditRouteMode = false,
+                selectedRouteIndex = 0,
+                statusBanner = "Mapped ${day.dayOfWeek} workout: ${day.title}"
+            )
+        }
+        generateRoute()
+    }
+
+    private fun parseWorkoutPaceSeconds(paceStr: String): Int? {
+        // Parses e.g. "8'15\"/mi" -> 495 seconds
+        val match = Regex("""(\d+)'(\d{2})""").find(paceStr) ?: return null
+        val mins = match.groupValues[1].toIntOrNull() ?: return null
+        val secs = match.groupValues[2].toIntOrNull() ?: return null
+        return (mins * 60 + secs).coerceIn(260, 960)
     }
 
     fun createGpxShareIntent(): Intent? {
@@ -803,5 +873,6 @@ class PacePlotViewModel(application: Application) : AndroidViewModel(application
     companion object {
         private const val PREFS_NAME = "paceplot_android_prefs"
         private const val KEY_UNIT_SYSTEM = "unit_system"
+        private const val KEY_MAP_THEME = "map_theme"
     }
 }

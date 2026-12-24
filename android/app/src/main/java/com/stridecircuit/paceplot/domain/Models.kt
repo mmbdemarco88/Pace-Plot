@@ -137,6 +137,12 @@ data class RunnerBadge(
     val unlocked: Boolean
 )
 
+enum class MapThemePreference(val label: String) {
+    AUTO("Auto"),
+    LIGHT("Day"),
+    DARK("Night")
+}
+
 data class CompletedRunSummary(
     val routeTitle: String,
     val distanceMiles: Double,
@@ -146,7 +152,8 @@ data class CompletedRunSummary(
     val avgHeartRate: Int,
     val calories: Int,
     val newlyUnlockedBadges: List<RunnerBadge>,
-    val completedAtIso: String
+    val completedAtIso: String,
+    val tracePath: List<LatLngPoint> = emptyList()
 )
 
 data class HeartRateZone(
@@ -155,6 +162,19 @@ data class HeartRateZone(
     val minBpm: Int,
     val maxBpm: Int,
     val description: String
+)
+
+data class DailyVolumePoint(
+    val dayLabel: String,
+    val miles: Double,
+    val isToday: Boolean
+)
+
+data class WeeklyVolumeSummary(
+    val dailyPoints: List<DailyVolumePoint>,
+    val totalMiles: Double,
+    val runCountLast7Days: Int,
+    val activeStreakDays: Int
 )
 
 enum class TrainingGoal(
